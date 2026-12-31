@@ -1,0 +1,896 @@
+/// Canonical MathWorks MATLAB Level 5 (`.mat`) Binary Writer (`MatWriter`).
+///
+/// Emits 100% spec-compliant Level 5 `.mat` files readable by MATLAB, Octave, SciPy,
+/// and Rust's `matfile 0.5.0`:
+/// - 128-byte Level 5 header in Little-Endian (`"IM"`) or Big-Endian (`"MI"`).
+/// - Automatic Small Data Element (SDE) packing when a subelement payload is `1..=4` bytes
+///   (and Normal 8-byte aligned elements otherwise), with optional toggle.
+/// - Uncompressed `miMATRIX` or RFC 1950 ZLIB `miCOMPRESSED` top-level elements.
+/// - Full support for all 10 dense numeric types (real & complex, plus MATLAB numeric
+///   downcasting helpers), `mxLOGICAL`, `mxCHAR` (UTF-8 & UTF-16), `mxSPARSE` (CSC real &
+///   complex), recursive `mxCELL`, `mxSTRUCT`, and `mxOBJECT`.
+namespace matlab_mat
+
+const DEFAULT_HEADER_DESC: str = "MATLAB 5.0 MAT-file, Platform: Blood, Created by: matlab_mat 0.1.0"
+
+/// Canonical MATLAB Level 5 `.mat` file builder.
+pub struct MatWriter {
+    priv endianness: Endianness,
+    priv description: str,
+    priv subsys_data_offset: u64,
+    priv compress: bool,
+    priv compression_level: u8,
+    priv use_sde: bool,
+    priv body: std.bytes.Bytes,
+}
+
+/// Create a new Little-Endian (`"IM"`) uncompressed Level 5 `.mat` writer with automatic SDE.
+pub fn MatWriter.new() -> MatWriter {
+    MatWriter.with_endianness(.Little)
+}
+
+/// Create a new Big-Endian (`"MI"`) uncompressed Level 5 `.mat` writer with automatic SDE.
+pub fn MatWriter.big_endian() -> MatWriter {
+    MatWriter.with_endianness(.Big)
+}
+
+/// Create a new Level 5 `.mat` writer with explicit `endianness`.
+pub fn MatWriter.with_endianness(endianness: Endianness) -> MatWriter {
+    MatWriter {
+        endianness,
+        description: DEFAULT_HEADER_DESC,
+        subsys_data_offset: 0u64,
+        compress: false,
+        compression_level: 6u8,
+        use_sde: true,
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+/// Set the 116-byte header descriptive text (must be >= 4 non-NUL bytes; truncated/space-padded to 116B).
+pub fn MatWriter.set_description(mut w: MatWriter, desc: str) fails { MatError } {
+    if desc.len() < 4u64 || desc.byte(0u64) == 0u8 || desc.byte(1u64) == 0u8
+        || desc.byte(2u64) == 0u8 || desc.byte(3u64) == 0u8
+    {
+        fail .NotLevel5Header
+    }
+    w.description = desc.clone()
+}
+
+/// Set the 8-byte subsystem data offset field in the Level 5 header (`0` writes 8 zero bytes).
+pub fn MatWriter.set_subsys_data_offset(mut w: MatWriter, offset: u64) {
+    w.subsys_data_offset = offset
+}
+
+/// Enable or disable `miCOMPRESSED` (RFC 1950 ZLIB) wrapping for subsequently written top-level arrays.
+pub fn MatWriter.set_compress(mut w: MatWriter, compress: bool) {
+    w.compress = compress
+}
+
+/// Set the ZLIB compression level (`0..=9`, default `6`) for `miCOMPRESSED` elements.
+pub fn MatWriter.set_compression_level(mut w: MatWriter, level: u8) {
+    w.compression_level = if level > 9u8 { 9u8 } else { level }
+}
+
+/// Enable or disable automatic Small Data Element (SDE) emission for `1..=4` byte subelements.
+pub fn MatWriter.set_use_sde(mut w: MatWriter, use_sde: bool) {
+    w.use_sde = use_sde
+}
+
+// ---------------------------------------------------------------------------
+// Internal Endian-Aware Binary Encoding Primitives
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn push_u16_end(mut out: std.bytes.Bytes, v: u16, endian: Endianness) {
+    match endian {
+        .Little => out.push_u16_le(v),
+        .Big => out.push_u16_be(v),
+    }
+}
+
+@inline(always)
+priv fn push_u32_end(mut out: std.bytes.Bytes, v: u32, endian: Endianness) {
+    match endian {
+        .Little => out.push_u32_le(v),
+        .Big => out.push_u32_be(v),
+    }
+}
+
+@inline(always)
+priv fn push_u64_end(mut out: std.bytes.Bytes, v: u64, endian: Endianness) {
+    match endian {
+        .Little => out.push_u64_le(v),
+        .Big => out.push_u64_be(v),
+    }
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Emit a subelement (SDE when `use_sde && 1 <= len <= 4` and not `Matrix`/`Compressed`,
+/// otherwise Normal 8-byte tag + payload + 8-byte alignment zero padding).
+priv fn emit_element_bytes(
+    mut out: std.bytes.Bytes,
+    dt: DataType,
+    data: [u8],
+    endian: Endianness,
+    use_sde: bool,
+) fails { MatError } {
+    let n: u64 = data.len()
+    if n > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    if use_sde && n >= 1u64 && n <= 4u64 && dt != .Matrix && dt != .Compressed {
+        let w0: u32 = (n.to_u32() << 16u32) | (dt.to_raw() & 0xFFFFu32)
+        push_u32_end(mut out, w0, endian)
+        out.push_bytes(data)
+        push_zeros(mut out, 4u64 - n)
+        return
+    }
+    push_u32_end(mut out, dt.to_raw(), endian)
+    push_u32_end(mut out, n.to_u32(), endian)
+    out.push_bytes(data)
+    if dt != .Compressed {
+        push_zeros(mut out, pad8_len(n))
+    }
+}
+
+priv fn validate_dims_for_writer(dims: [i32]) -> u64 fails { MatError } {
+    if dims.len() < 2u64 || dims.len() > DEFAULT_MAX_DIMS.to_u64() {
+        fail .InvalidWriterInput
+    }
+    let total: u64 = 1u64
+    let i: u64 = 0u64
+    while i < dims.len() {
+        if dims[i] < 0i32 {
+            fail .InvalidWriterInput
+        }
+        total = checked_mul_u64(total, dims[i].to_u64())?
+        i += 1u64
+    }
+    total
+}
+
+priv fn emit_matrix_header_subelements(
+    mut out: std.bytes.Bytes,
+    flags: ArrayFlags,
+    dims: [i32],
+    name: [u8],
+    endian: Endianness,
+    use_sde: bool,
+) fails { MatError } {
+    // 1. Array Flags (always Normal miUINT32, len == 8)
+    let flags_byte: u8 = (if flags.complex { MX_FLAG_COMPLEX } else { 0u8 })
+        | (if flags.global { MX_FLAG_GLOBAL } else { 0u8 })
+        | (if flags.logical { MX_FLAG_LOGICAL } else { 0u8 })
+    let w0: u32 = flags.mx_class.to_raw().to_u32() | (flags_byte.to_u32() << 8u32)
+    push_u32_end(mut out, DataType.UInt32.to_raw(), endian)
+    push_u32_end(mut out, 8u32, endian)
+    push_u32_end(mut out, w0, endian)
+    push_u32_end(mut out, flags.nzmax, endian)
+
+    // 2. Dimensions Array (always Normal miINT32, len == dims.len() * 4 >= 8)
+    let dims_bytes: u64 = dims.len() * 4u64
+    push_u32_end(mut out, DataType.Int32.to_raw(), endian)
+    push_u32_end(mut out, dims_bytes.to_u32(), endian)
+    let i: u64 = 0u64
+    while i < dims.len() {
+        push_u32_end(mut out, dims[i].to_u32(), endian)
+        i += 1u64
+    }
+    push_zeros(mut out, pad8_len(dims_bytes))
+
+    // 3. Array Name (miINT8; SDE when 1..=4 bytes and use_sde == true; Normal len=0 for empty)
+    emit_element_bytes(mut out, .Int8, name, endian, use_sde)?
+}
+
+// Numeric vector encoders into raw bytes
+priv fn encode_f64_bytes(vals: [f64], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u64_end(mut b, vals[i].to_bits(), endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_f32_bytes(vals: [f32], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u32_end(mut b, vals[i].to_bits(), endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_i64_bytes(vals: [i64], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u64_end(mut b, vals[i].to_u64(), endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_u64_bytes(vals: [u64], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u64_end(mut b, vals[i], endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_i32_bytes(vals: [i32], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u32_end(mut b, vals[i].to_u32(), endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_u32_bytes(vals: [u32], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u32_end(mut b, vals[i], endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_i16_bytes(vals: [i16], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u16_end(mut b, vals[i].to_u16(), endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_u16_bytes(vals: [u16], endian: Endianness) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u16_end(mut b, vals[i], endian)
+        i += 1u64
+    }
+    b
+}
+
+priv fn encode_i8_bytes(vals: [i8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        b.push_byte(vals[i].to_u8())
+        i += 1u64
+    }
+    b
+}
+
+/// Emit a complete `miMATRIX` element (8B `miMATRIX` tag + payload) into `dst`.
+priv fn emit_matrix_payload_wrapped(
+    mut dst: std.bytes.Bytes,
+    payload: [u8],
+    endian: Endianness,
+) fails { MatError } {
+    emit_element_bytes(mut dst, .Matrix, payload, endian, false)?
+}
+
+/// Push a finished `miMATRIX` payload into `w.body` (either uncompressed `miMATRIX`
+/// or ZLIB `miCOMPRESSED` depending on `w.compress`).
+priv fn push_top_level_matrix(mut w: MatWriter, payload: [u8]) fails { MatError } {
+    if !w.compress {
+        emit_matrix_payload_wrapped(mut w.body, payload, w.endianness)?
+        return
+    }
+    let full_elem: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + payload.len() + 8u64)
+    emit_matrix_payload_wrapped(mut full_elem, payload, w.endianness)?
+    let zbytes: Vec<u8> = compress_zlib_level(full_elem.view_of(), w.compression_level)
+    emit_element_bytes(mut w.body, .Compressed, zbytes.view_of(), w.endianness, false)?
+}
+
+// ---------------------------------------------------------------------------
+// Public Typed Write Methods
+// ---------------------------------------------------------------------------
+
+pub fn MatWriter.write_f64(mut w: MatWriter, name: str, dims: [i32], real: [f64]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_f64_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Double, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_f64_complex(
+    mut w: MatWriter,
+    name: str,
+    dims: [i32],
+    real: [f64],
+    imag: [f64],
+) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total || imag.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Double, complex: true, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_f64_bytes(real, w.endianness)
+    let ib: std.bytes.Bytes = encode_f64_bytes(imag, w.endianness)
+    emit_element_bytes(mut pay, .Double, rb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Double, ib.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write an `mxDOUBLE` array whose payload is stored downcast as `miUINT8` (MATLAB type compression).
+pub fn MatWriter.write_f64_as_u8(mut w: MatWriter, name: str, dims: [i32], real: [u8]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .UInt8, real, w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write an `mxDOUBLE` array whose payload is stored downcast as `miINT16` (MATLAB type compression).
+pub fn MatWriter.write_f64_as_i16(mut w: MatWriter, name: str, dims: [i32], real: [i16]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i16_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Int16, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write an `mxDOUBLE` array whose payload is stored downcast as `miINT32` (MATLAB type compression).
+pub fn MatWriter.write_f64_as_i32(mut w: MatWriter, name: str, dims: [i32], real: [i32]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i32_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Int32, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_f32(mut w: MatWriter, name: str, dims: [i32], real: [f32]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Single, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_f32_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Single, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_f32_complex(
+    mut w: MatWriter,
+    name: str,
+    dims: [i32],
+    real: [f32],
+    imag: [f32],
+) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total || imag.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Single, complex: true, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_f32_bytes(real, w.endianness)
+    let ib: std.bytes.Bytes = encode_f32_bytes(imag, w.endianness)
+    emit_element_bytes(mut pay, .Single, rb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Single, ib.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_i8(mut w: MatWriter, name: str, dims: [i32], real: [i8]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Int8, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i8_bytes(real)
+    emit_element_bytes(mut pay, .Int8, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_u8(mut w: MatWriter, name: str, dims: [i32], real: [u8]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .UInt8, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .UInt8, real, w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_i16(mut w: MatWriter, name: str, dims: [i32], real: [i16]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Int16, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i16_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Int16, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_u16(mut w: MatWriter, name: str, dims: [i32], real: [u16]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .UInt16, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_u16_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .UInt16, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_i32(mut w: MatWriter, name: str, dims: [i32], real: [i32]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Int32, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i32_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Int32, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_u32(mut w: MatWriter, name: str, dims: [i32], real: [u32]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .UInt32, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_u32_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .UInt32, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_i64(mut w: MatWriter, name: str, dims: [i32], real: [i64]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Int64, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_i64_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .Int64, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_u64(mut w: MatWriter, name: str, dims: [i32], real: [u64]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if real.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .UInt64, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let rb: std.bytes.Bytes = encode_u64_bytes(real, w.endianness)
+    emit_element_bytes(mut pay, .UInt64, rb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+pub fn MatWriter.write_logical(mut w: MatWriter, name: str, dims: [i32], values: [bool]) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if values.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .UInt8, complex: false, global: false, logical: true, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        raw.push_byte(if values[i] { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+    emit_element_bytes(mut pay, .UInt8, raw.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write an `mxCHAR` 1xN UTF-8 string array (`miUTF8`).
+pub fn MatWriter.write_char(mut w: MatWriter, name: str, text: str) fails { MatError } {
+    let char_count: u64 = 0u64
+    let cs: std.text.Chars = text.chars()
+    for _ in cs {
+        char_count += 1u64
+    }
+    let dims: [i32; 2] = [1i32, char_count.to_i32()]
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Char, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Utf8, text, w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write an `mxCHAR` matrix with explicit UTF-16 code units (`miUTF16` or `miUINT16`).
+pub fn MatWriter.write_char_utf16(
+    mut w: MatWriter,
+    name: str,
+    dims: [i32],
+    units: [u16],
+    use_utf16_tag: bool,
+) fails { MatError } {
+    let total: u64 = validate_dims_for_writer(dims)?
+    if units.len() != total { fail .InvalidWriterInput }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Char, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let ub: std.bytes.Bytes = encode_u16_bytes(units, w.endianness)
+    let dt: DataType = if use_utf16_tag { .Utf16 } else { .UInt16 }
+    emit_element_bytes(mut pay, dt, ub.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write a real `mxSPARSE` CSC matrix (`dims = [nrows, ncols]`).
+pub fn MatWriter.write_sparse_f64(
+    mut w: MatWriter,
+    name: str,
+    nrows: i32,
+    ncols: i32,
+    ir: [i32],
+    jc: [i32],
+    pr: [f64],
+) fails { MatError } {
+    if nrows < 0i32 || ncols < 0i32 || jc.len() != ncols.to_u64() + 1u64 || ir.len() != pr.len() {
+        fail .InvalidWriterInput
+    }
+    let nzmax: u32 = if pr.len() == 0u64 { 1u32 } else { pr.len().to_u32() }
+    let dims: [i32; 2] = [nrows, ncols]
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Sparse, complex: false, global: false, logical: false, nzmax }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let irb: std.bytes.Bytes = encode_i32_bytes(ir, w.endianness)
+    let jcb: std.bytes.Bytes = encode_i32_bytes(jc, w.endianness)
+    let prb: std.bytes.Bytes = encode_f64_bytes(pr, w.endianness)
+    emit_element_bytes(mut pay, .Int32, irb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Int32, jcb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Double, prb.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Write a complex `mxSPARSE` CSC matrix (`dims = [nrows, ncols]`).
+pub fn MatWriter.write_sparse_f64_complex(
+    mut w: MatWriter,
+    name: str,
+    nrows: i32,
+    ncols: i32,
+    ir: [i32],
+    jc: [i32],
+    pr: [f64],
+    pi: [f64],
+) fails { MatError } {
+    if nrows < 0i32 || ncols < 0i32 || jc.len() != ncols.to_u64() + 1u64
+        || ir.len() != pr.len() || pi.len() != pr.len()
+    {
+        fail .InvalidWriterInput
+    }
+    let nzmax: u32 = if pr.len() == 0u64 { 1u32 } else { pr.len().to_u32() }
+    let dims: [i32; 2] = [nrows, ncols]
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: ArrayFlags = ArrayFlags { mx_class: .Sparse, complex: true, global: false, logical: false, nzmax }
+    emit_matrix_header_subelements(mut pay, flags, dims, name, w.endianness, w.use_sde)?
+    let irb: std.bytes.Bytes = encode_i32_bytes(ir, w.endianness)
+    let jcb: std.bytes.Bytes = encode_i32_bytes(jc, w.endianness)
+    let prb: std.bytes.Bytes = encode_f64_bytes(pr, w.endianness)
+    let pib: std.bytes.Bytes = encode_f64_bytes(pi, w.endianness)
+    emit_element_bytes(mut pay, .Int32, irb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Int32, jcb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Double, prb.view_of(), w.endianness, w.use_sde)?
+    emit_element_bytes(mut pay, .Double, pib.view_of(), w.endianness, w.use_sde)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Generic Recursive `MatArray` Encoder (Cell, Struct, Object, Empty, Sparse, All Numeric)
+// ---------------------------------------------------------------------------
+
+priv fn encode_mat_array_payload(
+    arr: MatArray,
+    endian: Endianness,
+    use_sde: bool,
+    depth: u32,
+) -> std.bytes.Bytes fails { MatError } {
+    if depth > MAX_DEPTH {
+        fail .DepthLimitExceeded { depth, max_depth: MAX_DEPTH }
+    }
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    if arr.is_empty || arr.data is .Empty {
+        return pay
+    }
+    let total: u64 = validate_dims_for_writer(arr.dims.view_of())?
+    let name_bytes: [u8] = if depth == 0u32 { arr.name } else { "" }
+
+    match arr.data {
+        .Empty => return pay,
+        .Numeric { data } => {
+            match data {
+                .Double { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Double, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_f64_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .Double, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_f64_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .Double, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .Single { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Single, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_f32_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .Single, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_f32_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .Single, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .Int8 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Int8, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_i8_bytes(real.view_of())
+                    emit_element_bytes(mut pay, .Int8, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_i8_bytes(iv.view_of())
+                        emit_element_bytes(mut pay, .Int8, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .UInt8 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .UInt8, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    emit_element_bytes(mut pay, .UInt8, real.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        emit_element_bytes(mut pay, .UInt8, iv.view_of(), endian, use_sde)?
+                    }
+                }
+                .Int16 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Int16, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_i16_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .Int16, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_i16_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .Int16, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .UInt16 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .UInt16, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_u16_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .UInt16, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_u16_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .UInt16, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .Int32 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Int32, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_i32_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .Int32, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_i32_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .Int32, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .UInt32 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .UInt32, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_u32_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .UInt32, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_u32_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .UInt32, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .Int64 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .Int64, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_i64_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .Int64, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_i64_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .Int64, ib.view_of(), endian, use_sde)?
+                    }
+                }
+                .UInt64 { real, imag } => {
+                    let is_c: bool = imag.is_some()
+                    let fl: ArrayFlags = ArrayFlags { mx_class: .UInt64, complex: is_c, global: arr.flags.global, logical: false, nzmax: 0u32 }
+                    emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+                    if real.len() != total { fail .InvalidWriterInput }
+                    let rb: std.bytes.Bytes = encode_u64_bytes(real.view_of(), endian)
+                    emit_element_bytes(mut pay, .UInt64, rb.view_of(), endian, use_sde)?
+                    if imag is .Some(iv) {
+                        if iv.len() != total { fail .InvalidWriterInput }
+                        let ib: std.bytes.Bytes = encode_u64_bytes(iv.view_of(), endian)
+                        emit_element_bytes(mut pay, .UInt64, ib.view_of(), endian, use_sde)?
+                    }
+                }
+            }
+        }
+        .Logical { data } => {
+            if data.len() != total { fail .InvalidWriterInput }
+            let fl: ArrayFlags = ArrayFlags { mx_class: .UInt8, complex: false, global: arr.flags.global, logical: true, nzmax: 0u32 }
+            emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+            let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+            let i: u64 = 0u64
+            while i < data.len() {
+                raw.push_byte(if data[i] { 1u8 } else { 0u8 })
+                i += 1u64
+            }
+            emit_element_bytes(mut pay, .UInt8, raw.view_of(), endian, use_sde)?
+        }
+        .Char { text, code_units } => {
+            let _ = code_units
+            let fl: ArrayFlags = ArrayFlags { mx_class: .Char, complex: false, global: arr.flags.global, logical: false, nzmax: 0u32 }
+            emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+            emit_element_bytes(mut pay, .Utf8, text, endian, use_sde)?
+        }
+        .Sparse { data } => {
+            if arr.dims.len() != 2u64 { fail .InvalidWriterInput }
+            let ncols: i32 = arr.dims[1u64]
+            if data.jc.len() != ncols.to_u64() + 1u64 { fail .InvalidWriterInput }
+            let is_c: bool = data.imag.is_some()
+            let nzmax: u32 = if data.nzmax > 0u32 { data.nzmax } else if data.real.len() == 0u64 { 1u32 } else { data.real.len().to_u32() }
+            let fl: ArrayFlags = ArrayFlags { mx_class: .Sparse, complex: is_c, global: arr.flags.global, logical: data.is_logical, nzmax }
+            emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+            let irb: std.bytes.Bytes = encode_i32_bytes(data.ir.view_of(), endian)
+            let jcb: std.bytes.Bytes = encode_i32_bytes(data.jc.view_of(), endian)
+            let prb: std.bytes.Bytes = encode_f64_bytes(data.real.view_of(), endian)
+            emit_element_bytes(mut pay, .Int32, irb.view_of(), endian, use_sde)?
+            emit_element_bytes(mut pay, .Int32, jcb.view_of(), endian, use_sde)?
+            emit_element_bytes(mut pay, .Double, prb.view_of(), endian, use_sde)?
+            if data.imag is .Some(piv) {
+                let pib: std.bytes.Bytes = encode_f64_bytes(piv.view_of(), endian)
+                emit_element_bytes(mut pay, .Double, pib.view_of(), endian, use_sde)?
+            }
+        }
+        .Cell { elements } => {
+            if elements.len() != total { fail .InvalidWriterInput }
+            let fl: ArrayFlags = ArrayFlags { mx_class: .Cell, complex: false, global: arr.flags.global, logical: false, nzmax: 0u32 }
+            emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+            let i: u64 = 0u64
+            while i < elements.len() {
+                let cpay: std.bytes.Bytes = encode_mat_array_payload(elements[i], endian, use_sde, depth + 1u32)?
+                emit_matrix_payload_wrapped(mut pay, cpay.view_of(), endian)?
+                i += 1u64
+            }
+        }
+        .Struct { data } => {
+            let nf: u64 = data.field_names.len()
+            let expected_children: u64 = checked_mul_u64(total, nf)?
+            if data.fields.len() != expected_children { fail .InvalidWriterInput }
+            let is_obj: bool = data.class_name.is_some()
+            let mx_cls: MxClass = if is_obj { .Object } else { .Struct }
+            let fl: ArrayFlags = ArrayFlags { mx_class: mx_cls, complex: false, global: arr.flags.global, logical: false, nzmax: 0u32 }
+            emit_matrix_header_subelements(mut pay, fl, arr.dims.view_of(), name_bytes, endian, use_sde)?
+            if data.class_name is .Some(cn) {
+                emit_element_bytes(mut pay, .Int8, cn, endian, use_sde)?
+            }
+            // Choose field_name_length: >= 32 (MATLAB standard), >= max_field_len + 1
+            let max_len: u64 = 31u64
+            let fi: u64 = 0u64
+            while fi < nf {
+                let flen: u64 = data.field_names[fi].len()
+                if flen > max_len {
+                    max_len = flen
+                }
+                fi += 1u64
+            }
+            let fnl: u64 = max_len + 1u64
+            if fnl > MAX_FIELD_NAME_LEN.to_u64() { fail .InvalidWriterInput }
+            let fnl_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            push_u32_end(mut fnl_buf, fnl.to_u32(), endian)
+            emit_element_bytes(mut pay, .Int32, fnl_buf.view_of(), endian, use_sde)?
+
+            let fnames_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nf * fnl)
+            fi = 0u64
+            while fi < nf {
+                let fn_s: view str = data.field_names[fi]
+                fnames_buf.push_str(fn_s)
+                push_zeros(mut fnames_buf, fnl - fn_s.len())
+                fi += 1u64
+            }
+            emit_element_bytes(mut pay, .Int8, fnames_buf.view_of(), endian, use_sde)?
+
+            let ci: u64 = 0u64
+            while ci < data.fields.len() {
+                let cpay: std.bytes.Bytes = encode_mat_array_payload(data.fields[ci], endian, use_sde, depth + 1u32)?
+                emit_matrix_payload_wrapped(mut pay, cpay.view_of(), endian)?
+                ci += 1u64
+            }
+        }
+    }
+    pay
+}
+
+/// Write any owned `MatArray` (numeric, logical, char, sparse, cell, struct, or object)
+/// into the `.mat` stream (uncompressed `miMATRIX` or ZLIB `miCOMPRESSED` per `w.compress`).
+pub fn MatWriter.write_array(mut w: MatWriter, arr: MatArray) fails { MatError } {
+    let pay: std.bytes.Bytes = encode_mat_array_payload(arr, w.endianness, w.use_sde, 0u32)?
+    push_top_level_matrix(mut w, pay.view_of())?
+}
+
+/// Finalize the 128-byte Level 5 header + all written elements into a complete `.mat` byte vector.
+pub fn MatWriter.finish(w: MatWriter) -> Vec<u8> {
+    let body_view: [u8] = w.body.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAT_HEADER_LEN + body_view.len())
+
+    // 0..116: Descriptive text (space-padded ASCII to 116 bytes)
+    let dlen: u64 = w.description.len()
+    let take_len: u64 = if dlen > MAT_DESC_LEN { MAT_DESC_LEN } else { dlen }
+    let i: u64 = 0u64
+    while i < take_len {
+        out.push_byte(w.description.byte(i))
+        i += 1u64
+    }
+    while i < MAT_DESC_LEN {
+        out.push_byte(0x20u8)
+        i += 1u64
+    }
+
+    // 116..124: Subsystem data offset (8 bytes)
+    push_u64_end(mut out, w.subsys_data_offset, w.endianness)
+
+    // 124..126: Version 0x0100 in file endianness
+    push_u16_end(mut out, MAT_VERSION_5, w.endianness)
+
+    // 126..128: Endian indicator ("IM" for LE, "MI" for BE)
+    match w.endianness {
+        .Little => {
+            out.push_byte(0x49u8)
+            out.push_byte(0x4Du8)
+        }
+        .Big => {
+            out.push_byte(0x4Du8)
+            out.push_byte(0x49u8)
+        }
+    }
+
+    out.push_bytes(body_view)
+    out.into_vec()
+}

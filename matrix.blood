@@ -1,0 +1,1553 @@
+/// Complete MathWorks MATLAB Level 5 `miMATRIX` (`mxArray`) N-D Array Codec:
+///
+/// 1. **Zero-Allocation Fast Views (`@budget(max_heap_allocs: 0)`):**
+///    - `MatFileView`, `MatMatrixIter`, `MatrixView`, `DimIter`, `CellElemIter`,
+///      `StructFieldIter` — parse and iterate uncompressed `miMATRIX` streams (and
+///      caller-buffered decompressed `miCOMPRESSED` payloads) across all 15 `mxClass`
+///      types with 0 heap allocations.
+/// 2. **Full Owned Tree (`MatFile`, `MatArray`, `MatData`, `NumericData`, `SparseData`,
+///    `StructData`):**
+///    - Transparently decodes both uncompressed `miMATRIX` and RFC 1950 ZLIB
+///      `miCOMPRESSED` top-level elements into typed arrays: numeric real & complex
+///      (with automatic MATLAB type-downcasting widening), `mxLOGICAL`, `mxCHAR`
+///      (`miUTF8` / `miUTF16` / `miUINT16` / `miUTF32` / `miUINT8` / `miINT8`),
+///      `mxSPARSE` (CSC `ir`/`jc`/`pr`/`pi`), recursive `mxCELL`, `mxSTRUCT`, and
+///      `mxOBJECT` bounded by `MatLimits.max_depth` (`MAX_DEPTH = 32`).
+namespace matlab_mat
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Dimension Iterator (`DimIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over an `miMATRIX`'s N-D Fortran column-major
+/// dimensions (`i32`).
+@derive(Copy)
+pub struct DimIter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv pos: u64,
+    priv remaining: u32,
+}
+
+@inline(always)
+pub fn DimIter.remaining(it: DimIter) -> u32 {
+    it.remaining
+}
+
+@inline(always)
+pub fn DimIter.next(mut it: DimIter) -> Option<i32> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let d: i32 = load_i32(it.buf, it.pos, it.endianness)
+    it.pos += 4u64
+    it.remaining -= 1u32
+    .Some(d)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `MatrixView` (All 15 `mxClass` Types + Empty Placeholder)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a validated `miMATRIX` payload.
+@derive(Copy)
+pub struct MatrixView {
+    /// Borrowed `miMATRIX` payload bytes (after the 8-byte `miMATRIX` tag).
+    pub payload: [u8],
+    /// Endianness inherited from the enclosing `.mat` header.
+    pub endianness: Endianness,
+    /// `true` when this `miMATRIX` had `byte_size == 0` (empty cell / empty struct field).
+    pub is_empty: bool,
+    /// Decoded Array Flags (`mx_class`, `complex`, `global`, `logical`, `nzmax`).
+    pub flags: ArrayFlags,
+    /// Byte offset inside `payload` of the `i32` dimensions data.
+    priv dims_offset: u64,
+    /// Number of dimensions (`>= 2` for non-empty matrices; `0` for empty placeholder).
+    pub ndims: u32,
+    /// Total logical element count (product of all dimensions).
+    pub total_elems: u64,
+    /// Borrowed array name bytes (empty for nested cell/struct child matrices).
+    pub name: [u8],
+    /// Numeric real part (`pr`) / char data descriptor.
+    priv real_type: DataType,
+    priv real_offset: u64,
+    priv real_len: u64,
+    /// Numeric imaginary part (`pi`) descriptor (present when `flags.complex`).
+    priv has_imag: bool,
+    priv imag_type: DataType,
+    priv imag_offset: u64,
+    priv imag_len: u64,
+    /// Sparse CSC descriptors (`ir`, `jc`, `nnz`).
+    priv ir_offset: u64,
+    priv ir_len: u64,
+    priv jc_offset: u64,
+    priv jc_len: u64,
+    priv sparse_nnz_val: u64,
+    /// Struct / Object metadata (`class_name`, `field_name_len`, `field_count`, `field_names_offset`).
+    pub class_name: [u8],
+    pub field_name_len: u32,
+    pub field_count: u32,
+    priv field_names_offset: u64,
+    /// Byte offset inside `payload` where nested `miMATRIX` children begin (`mxCELL`/`mxSTRUCT`/`mxOBJECT`).
+    priv children_offset: u64,
+    /// Nesting depth of this matrix (`0` for top-level).
+    pub depth: u32,
+    /// Limits carried forward for child iteration.
+    priv limits: MatLimits,
+}
+
+priv fn make_empty_matrix_view(
+    payload: [u8],
+    endian: Endianness,
+    depth: u32,
+    limits: MatLimits,
+) -> MatrixView from { payload } {
+    let empty_slice: [u8] = payload[0u64..0u64]
+    MatrixView {
+        payload,
+        endianness: endian,
+        is_empty: true,
+        flags: ArrayFlags {
+            mx_class: .Double,
+            complex: false,
+            global: false,
+            logical: false,
+            nzmax: 0u32,
+        },
+        dims_offset: 0u64,
+        ndims: 0u32,
+        total_elems: 0u64,
+        name: empty_slice,
+        real_type: .Double,
+        real_offset: 0u64,
+        real_len: 0u64,
+        has_imag: false,
+        imag_type: .Double,
+        imag_offset: 0u64,
+        imag_len: 0u64,
+        ir_offset: 0u64,
+        ir_len: 0u64,
+        jc_offset: 0u64,
+        jc_len: 0u64,
+        sparse_nnz_val: 0u64,
+        class_name: empty_slice,
+        field_name_len: 0u32,
+        field_count: 0u32,
+        field_names_offset: 0u64,
+        children_offset: 0u64,
+        depth,
+        limits,
+    }
+}
+
+/// Validate and skip one `miMATRIX` subelement payload at `depth`, enforcing `limits`.
+priv fn validate_matrix_payload_depth(
+    payload: [u8],
+    endian: Endianness,
+    limits: MatLimits,
+    depth: u32,
+) -> MatrixView from { payload } fails { MatError } {
+    if depth > limits.max_depth {
+        fail .DepthLimitExceeded { depth, max_depth: limits.max_depth }
+    }
+    if payload.len() == 0u64 {
+        return make_empty_matrix_view(payload, endian, depth, limits)
+    }
+
+    // 1. Array Flags subelement (must be Normal miUINT32, byte_size == 8)
+    let flags_tag: ElementTag = parse_element_tag(payload, 0u64, endian, false)?
+    if flags_tag.is_sde || flags_tag.data_type != .UInt32 || flags_tag.data_len != 8u64 {
+        fail .InvalidArrayFlags { offset: 0u64 }
+    }
+    let w0: u32 = load_u32(payload, flags_tag.data_offset, endian)
+    let nzmax: u32 = load_u32(payload, flags_tag.data_offset + 4u64, endian)
+    let class_raw: u8 = (w0 & 0xFFu32).to_u8()
+    let flags_byte: u8 = ((w0 >> 8u32) & 0xFFu32).to_u8()
+    let mx_class: MxClass = MxClass.from_raw(class_raw, flags_tag.data_offset)?
+    let flags: ArrayFlags = ArrayFlags {
+        mx_class,
+        complex: (flags_byte & MX_FLAG_COMPLEX) != 0u8,
+        global: (flags_byte & MX_FLAG_GLOBAL) != 0u8,
+        logical: (flags_byte & MX_FLAG_LOGICAL) != 0u8,
+        nzmax,
+    }
+    let pos: u64 = flags_tag.next_offset
+
+    // 2. Dimensions Array subelement (miINT32, >= 8 bytes, divisible by 4, each dim >= 0)
+    let dims_pos: u64 = pos
+    let dims_tag: ElementTag = parse_element_tag(payload, dims_pos, endian, false)?
+    if dims_tag.data_type != .Int32 || dims_tag.data_len < 8u64 || (dims_tag.data_len & 3u64) != 0u64 {
+        fail .InvalidDimensions { offset: dims_pos }
+    }
+    let ndims64: u64 = dims_tag.data_len / 4u64
+    if ndims64 > limits.max_dims.to_u64() {
+        fail .InvalidDimensions { offset: dims_pos }
+    }
+    let ndims: u32 = ndims64.to_u32()
+    let total_elems: u64 = 1u64
+    let di: u64 = 0u64
+    while di < ndims64 {
+        let d: i32 = load_i32(payload, dims_tag.data_offset + di * 4u64, endian)
+        if d < 0i32 {
+            fail .InvalidDimensions { offset: dims_tag.data_offset + di * 4u64 }
+        }
+        total_elems = checked_mul_u64(total_elems, d.to_u64())?
+        if total_elems > limits.max_elements_per_array {
+            fail .ElementCountLimitExceeded { count: total_elems, max: limits.max_elements_per_array }
+        }
+        di += 1u64
+    }
+    pos = dims_tag.next_offset
+
+    // 3. Array Name subelement (miINT8 — also accept miUINT8/miUTF8; Normal or SDE; empty allowed for children)
+    let name_pos: u64 = pos
+    let name_tag: ElementTag = parse_element_tag(payload, name_pos, endian, false)?
+    if name_tag.data_type != .Int8 && name_tag.data_type != .UInt8 && name_tag.data_type != .Utf8 {
+        fail .InvalidName { offset: name_pos }
+    }
+    let name_slice: [u8] = payload[name_tag.data_offset..name_tag.data_offset + name_tag.data_len]
+    if !is_valid_utf8(name_slice) {
+        fail .InvalidName { offset: name_pos }
+    }
+    pos = name_tag.next_offset
+
+    let empty_slice: [u8] = payload[0u64..0u64]
+
+    // 4. Class-specific subelements
+    match mx_class {
+        .Double | .Single | .Int8 | .UInt8 | .Int16 | .UInt16
+        | .Int32 | .UInt32 | .Int64 | .UInt64 => {
+            // Real part subelement (pr)
+            let pr_tag: ElementTag = parse_element_tag(payload, pos, endian, false)?
+            if !data_type_compatible_for_class(mx_class, pr_tag.data_type) {
+                fail .IncompatibleStorageType { mx_class, storage: pr_tag.data_type }
+            }
+            let pr_usz: u64 = pr_tag.data_type.unit_size()
+            if pr_usz == 0u64 || (pr_tag.data_len % pr_usz) != 0u64 {
+                fail .ElementCountMismatch { expected: total_elems, actual: 0u64 }
+            }
+            let pr_count: u64 = pr_tag.data_len / pr_usz
+            if pr_count != total_elems {
+                fail .ElementCountMismatch { expected: total_elems, actual: pr_count }
+            }
+            pos = pr_tag.next_offset
+
+            let has_imag: bool = flags.complex
+            let imag_type: DataType = pr_tag.data_type
+            let imag_offset: u64 = 0u64
+            let imag_len: u64 = 0u64
+            if has_imag {
+                let pi_tag: ElementTag = parse_element_tag(payload, pos, endian, false)?
+                if !data_type_compatible_for_class(mx_class, pi_tag.data_type) {
+                    fail .IncompatibleStorageType { mx_class, storage: pi_tag.data_type }
+                }
+                let pi_usz: u64 = pi_tag.data_type.unit_size()
+                if pi_usz == 0u64 || (pi_tag.data_len % pi_usz) != 0u64 {
+                    fail .ElementCountMismatch { expected: total_elems, actual: 0u64 }
+                }
+                let pi_count: u64 = pi_tag.data_len / pi_usz
+                if pi_count != total_elems {
+                    fail .ElementCountMismatch { expected: total_elems, actual: pi_count }
+                }
+                imag_type = pi_tag.data_type
+                imag_offset = pi_tag.data_offset
+                imag_len = pi_count
+                pos = pi_tag.next_offset
+            }
+
+            MatrixView {
+                payload,
+                endianness: endian,
+                is_empty: false,
+                flags,
+                dims_offset: dims_tag.data_offset,
+                ndims,
+                total_elems,
+                name: name_slice,
+                real_type: pr_tag.data_type,
+                real_offset: pr_tag.data_offset,
+                real_len: pr_count,
+                has_imag,
+                imag_type,
+                imag_offset,
+                imag_len,
+                ir_offset: 0u64,
+                ir_len: 0u64,
+                jc_offset: 0u64,
+                jc_len: 0u64,
+                sparse_nnz_val: 0u64,
+                class_name: empty_slice,
+                field_name_len: 0u32,
+                field_count: 0u32,
+                field_names_offset: 0u64,
+                children_offset: 0u64,
+                depth,
+                limits,
+            }
+        }
+        .Char => {
+            let ch_pos: u64 = pos
+            let ch_tag: ElementTag = parse_element_tag(payload, ch_pos, endian, false)?
+            if !ch_tag.data_type.is_char_storage() {
+                fail .InvalidCharData { offset: ch_pos }
+            }
+            let usz: u64 = ch_tag.data_type.unit_size()
+            if usz == 0u64 || (ch_tag.data_len % usz) != 0u64 {
+                fail .InvalidCharData { offset: ch_pos }
+            }
+            if ch_tag.data_type == .Utf8 {
+                let raw_utf8: [u8] = payload[ch_tag.data_offset..ch_tag.data_offset + ch_tag.data_len]
+                if !is_valid_utf8(raw_utf8) {
+                    fail .InvalidCharData { offset: ch_pos }
+                }
+            }
+            MatrixView {
+                payload,
+                endianness: endian,
+                is_empty: false,
+                flags,
+                dims_offset: dims_tag.data_offset,
+                ndims,
+                total_elems,
+                name: name_slice,
+                real_type: ch_tag.data_type,
+                real_offset: ch_tag.data_offset,
+                real_len: ch_tag.data_len,
+                has_imag: false,
+                imag_type: .Utf8,
+                imag_offset: 0u64,
+                imag_len: 0u64,
+                ir_offset: 0u64,
+                ir_len: 0u64,
+                jc_offset: 0u64,
+                jc_len: 0u64,
+                sparse_nnz_val: 0u64,
+                class_name: empty_slice,
+                field_name_len: 0u32,
+                field_count: 0u32,
+                field_names_offset: 0u64,
+                children_offset: 0u64,
+                depth,
+                limits,
+            }
+        }
+        .Sparse => {
+            if ndims != 2u32 {
+                fail .InvalidSparseMatrix { offset: dims_pos }
+            }
+            let nrows: i32 = load_i32(payload, dims_tag.data_offset, endian)
+            let ncols: i32 = load_i32(payload, dims_tag.data_offset + 4u64, endian)
+            let expected_jc: u64 = ncols.to_u64() + 1u64
+
+            // ir (row indices, miINT32)
+            let ir_pos: u64 = pos
+            let ir_tag: ElementTag = parse_element_tag(payload, ir_pos, endian, false)?
+            if ir_tag.data_type != .Int32 || (ir_tag.data_len & 3u64) != 0u64 {
+                fail .InvalidSparseMatrix { offset: ir_pos }
+            }
+            let ir_len: u64 = ir_tag.data_len / 4u64
+            pos = ir_tag.next_offset
+
+            // jc (column offsets, miINT32, length == ncols + 1)
+            let jc_pos: u64 = pos
+            let jc_tag: ElementTag = parse_element_tag(payload, jc_pos, endian, false)?
+            if jc_tag.data_type != .Int32 || (jc_tag.data_len & 3u64) != 0u64 {
+                fail .InvalidSparseMatrix { offset: jc_pos }
+            }
+            let jc_len: u64 = jc_tag.data_len / 4u64
+            if jc_len != expected_jc {
+                fail .InvalidSparseMatrix { offset: jc_pos }
+            }
+            // Validate CSC invariants: jc[0] == 0, non-decreasing, jc[ncols] <= ir_len
+            let prev_jc: i32 = load_i32(payload, jc_tag.data_offset, endian)
+            if prev_jc != 0i32 {
+                fail .InvalidSparseMatrix { offset: jc_tag.data_offset }
+            }
+            let ji: u64 = 1u64
+            while ji < jc_len {
+                let cur_jc: i32 = load_i32(payload, jc_tag.data_offset + ji * 4u64, endian)
+                if cur_jc < prev_jc {
+                    fail .InvalidSparseMatrix { offset: jc_tag.data_offset + ji * 4u64 }
+                }
+                prev_jc = cur_jc
+                ji += 1u64
+            }
+            let nnz: u64 = prev_jc.to_u64()
+            if nnz > ir_len || nnz > limits.max_elements_per_array {
+                fail .InvalidSparseMatrix { offset: jc_pos }
+            }
+            // Validate row indices in 0..nrows for all active non-zeros
+            let ri: u64 = 0u64
+            while ri < nnz {
+                let r_idx: i32 = load_i32(payload, ir_tag.data_offset + ri * 4u64, endian)
+                if r_idx < 0i32 || r_idx >= nrows {
+                    fail .InvalidSparseMatrix { offset: ir_tag.data_offset + ri * 4u64 }
+                }
+                ri += 1u64
+            }
+            pos = jc_tag.next_offset
+
+            // pr (real values)
+            let pr_pos: u64 = pos
+            let pr_tag: ElementTag = parse_element_tag(payload, pr_pos, endian, false)?
+            if !pr_tag.data_type.is_numeric() {
+                fail .InvalidSparseMatrix { offset: pr_pos }
+            }
+            let pr_usz: u64 = pr_tag.data_type.unit_size()
+            if pr_usz == 0u64 || (pr_tag.data_len % pr_usz) != 0u64 {
+                fail .InvalidSparseMatrix { offset: pr_pos }
+            }
+            let pr_count: u64 = pr_tag.data_len / pr_usz
+            if pr_count < nnz {
+                fail .InvalidSparseMatrix { offset: pr_pos }
+            }
+            pos = pr_tag.next_offset
+
+            // Optional pi (imaginary values)
+            let has_imag: bool = flags.complex
+            let imag_type: DataType = pr_tag.data_type
+            let imag_offset: u64 = 0u64
+            let imag_len: u64 = 0u64
+            if has_imag {
+                let pi_pos: u64 = pos
+                let pi_tag: ElementTag = parse_element_tag(payload, pi_pos, endian, false)?
+                if !pi_tag.data_type.is_numeric() {
+                    fail .InvalidSparseMatrix { offset: pi_pos }
+                }
+                let pi_usz: u64 = pi_tag.data_type.unit_size()
+                if pi_usz == 0u64 || (pi_tag.data_len % pi_usz) != 0u64 {
+                    fail .InvalidSparseMatrix { offset: pi_pos }
+                }
+                let pi_count: u64 = pi_tag.data_len / pi_usz
+                if pi_count < nnz {
+                    fail .InvalidSparseMatrix { offset: pi_pos }
+                }
+                imag_type = pi_tag.data_type
+                imag_offset = pi_tag.data_offset
+                imag_len = pi_count
+                pos = pi_tag.next_offset
+            }
+
+            MatrixView {
+                payload,
+                endianness: endian,
+                is_empty: false,
+                flags,
+                dims_offset: dims_tag.data_offset,
+                ndims,
+                total_elems,
+                name: name_slice,
+                real_type: pr_tag.data_type,
+                real_offset: pr_tag.data_offset,
+                real_len: pr_count,
+                has_imag,
+                imag_type,
+                imag_offset,
+                imag_len,
+                ir_offset: ir_tag.data_offset,
+                ir_len,
+                jc_offset: jc_tag.data_offset,
+                jc_len,
+                sparse_nnz_val: nnz,
+                class_name: empty_slice,
+                field_name_len: 0u32,
+                field_count: 0u32,
+                field_names_offset: 0u64,
+                children_offset: 0u64,
+                depth,
+                limits,
+            }
+        }
+        .Cell => {
+            let children_offset: u64 = pos
+            let ccur: u64 = children_offset
+            let ci: u64 = 0u64
+            while ci < total_elems {
+                let ctag: ElementTag = parse_element_tag(payload, ccur, endian, false)?
+                if ctag.data_type != .Matrix {
+                    fail .NotAMatrix { actual: ctag.data_type }
+                }
+                let child_payload: [u8] = payload[ctag.data_offset..ctag.data_offset + ctag.data_len]
+                let _ = validate_matrix_payload_depth(child_payload, endian, limits, depth + 1u32)?
+                ccur = ctag.next_offset
+                ci += 1u64
+            }
+            MatrixView {
+                payload,
+                endianness: endian,
+                is_empty: false,
+                flags,
+                dims_offset: dims_tag.data_offset,
+                ndims,
+                total_elems,
+                name: name_slice,
+                real_type: .Matrix,
+                real_offset: 0u64,
+                real_len: 0u64,
+                has_imag: false,
+                imag_type: .Matrix,
+                imag_offset: 0u64,
+                imag_len: 0u64,
+                ir_offset: 0u64,
+                ir_len: 0u64,
+                jc_offset: 0u64,
+                jc_len: 0u64,
+                sparse_nnz_val: 0u64,
+                class_name: empty_slice,
+                field_name_len: 0u32,
+                field_count: 0u32,
+                field_names_offset: 0u64,
+                children_offset,
+                depth,
+                limits,
+            }
+        }
+        .Struct | .Object => {
+            let class_name: [u8] = empty_slice
+            if mx_class == .Object {
+                let cn_pos: u64 = pos
+                let cn_tag: ElementTag = parse_element_tag(payload, cn_pos, endian, false)?
+                if cn_tag.data_type != .Int8 && cn_tag.data_type != .UInt8 && cn_tag.data_type != .Utf8 {
+                    fail .InvalidStructMetadata { offset: cn_pos }
+                }
+                let cn_bytes: [u8] = payload[cn_tag.data_offset..cn_tag.data_offset + cn_tag.data_len]
+                if !is_valid_utf8(cn_bytes) {
+                    fail .InvalidStructMetadata { offset: cn_pos }
+                }
+                class_name = cn_bytes
+                pos = cn_tag.next_offset
+            }
+
+            // Field Name Length subelement (miINT32, byte_size == 4, SDE or Normal)
+            let fnl_pos: u64 = pos
+            let fnl_tag: ElementTag = parse_element_tag(payload, fnl_pos, endian, false)?
+            if fnl_tag.data_type != .Int32 || fnl_tag.data_len != 4u64 {
+                fail .InvalidStructMetadata { offset: fnl_pos }
+            }
+            let fnl_raw: i32 = load_i32(payload, fnl_tag.data_offset, endian)
+            if fnl_raw <= 0i32 || fnl_raw.to_u32() > MAX_FIELD_NAME_LEN {
+                fail .InvalidStructMetadata { offset: fnl_pos }
+            }
+            let field_name_len: u32 = fnl_raw.to_u32()
+            pos = fnl_tag.next_offset
+
+            // Field Names subelement (miINT8, byte_size divisible by field_name_len)
+            let fn_pos: u64 = pos
+            let fn_tag: ElementTag = parse_element_tag(payload, fn_pos, endian, false)?
+            if fn_tag.data_type != .Int8 && fn_tag.data_type != .UInt8 && fn_tag.data_type != .Utf8 {
+                fail .InvalidStructMetadata { offset: fn_pos }
+            }
+            let fnl64: u64 = field_name_len.to_u64()
+            if (fn_tag.data_len % fnl64) != 0u64 {
+                fail .InvalidStructMetadata { offset: fn_pos }
+            }
+            let field_count64: u64 = fn_tag.data_len / fnl64
+            if field_count64 > limits.max_fields.to_u64() {
+                fail .InvalidStructMetadata { offset: fn_pos }
+            }
+            let field_count: u32 = field_count64.to_u32()
+            // Validate every NUL-terminated field name is valid UTF-8
+            let fi: u64 = 0u64
+            while fi < field_count64 {
+                let slot_off: u64 = fn_tag.data_offset + fi * fnl64
+                let fname: [u8] = trim_trailing_nul(payload[slot_off..slot_off + fnl64])
+                if !is_valid_utf8(fname) {
+                    fail .InvalidName { offset: slot_off }
+                }
+                fi += 1u64
+            }
+            pos = fn_tag.next_offset
+
+            // Validate all total_elems * field_count child miMATRIX elements
+            let total_children: u64 = checked_mul_u64(total_elems, field_count64)?
+            if total_children > limits.max_elements_per_array {
+                fail .ElementCountLimitExceeded { count: total_children, max: limits.max_elements_per_array }
+            }
+            let children_offset: u64 = pos
+            let ccur: u64 = children_offset
+            let ci: u64 = 0u64
+            while ci < total_children {
+                let ctag: ElementTag = parse_element_tag(payload, ccur, endian, false)?
+                if ctag.data_type != .Matrix {
+                    fail .NotAMatrix { actual: ctag.data_type }
+                }
+                let child_payload: [u8] = payload[ctag.data_offset..ctag.data_offset + ctag.data_len]
+                let _ = validate_matrix_payload_depth(child_payload, endian, limits, depth + 1u32)?
+                ccur = ctag.next_offset
+                ci += 1u64
+            }
+
+            MatrixView {
+                payload,
+                endianness: endian,
+                is_empty: false,
+                flags,
+                dims_offset: dims_tag.data_offset,
+                ndims,
+                total_elems,
+                name: name_slice,
+                real_type: .Matrix,
+                real_offset: 0u64,
+                real_len: 0u64,
+                has_imag: false,
+                imag_type: .Matrix,
+                imag_offset: 0u64,
+                imag_len: 0u64,
+                ir_offset: 0u64,
+                ir_len: 0u64,
+                jc_offset: 0u64,
+                jc_len: 0u64,
+                sparse_nnz_val: 0u64,
+                class_name,
+                field_name_len,
+                field_count,
+                field_names_offset: fn_tag.data_offset,
+                children_offset,
+                depth,
+                limits,
+            }
+        }
+    }
+}
+
+/// Parse a complete `miMATRIX` Data Element (starting with its 8-byte `miMATRIX` tag)
+/// with default `MatLimits` and 0 heap allocations. Works on both uncompressed top-level
+/// elements and decompressed `miCOMPRESSED` scratch buffers.
+pub fn MatrixView.parse(buf: [u8], endian: Endianness) -> MatrixView from { buf } fails { MatError } {
+    MatrixView.parse_with_limits(buf, endian, MatLimits.default())?
+}
+
+/// Parse a complete `miMATRIX` Data Element (starting with its 8-byte `miMATRIX` tag)
+/// under explicit `limits` with 0 heap allocations.
+pub fn MatrixView.parse_with_limits(
+    buf: [u8],
+    endian: Endianness,
+    limits: MatLimits,
+) -> MatrixView from { buf } fails { MatError } {
+    let tag: ElementTag = parse_element_tag(buf, 0u64, endian, true)?
+    if tag.data_type != .Matrix {
+        fail .NotAMatrix { actual: tag.data_type }
+    }
+    let payload: [u8] = buf[tag.data_offset..tag.data_offset + tag.data_len]
+    validate_matrix_payload_depth(payload, endian, limits, 0u32)?
+}
+
+/// Parse an `miMATRIX` payload slice directly (without the outer 8-byte `miMATRIX` tag).
+pub fn MatrixView.parse_payload(
+    payload: [u8],
+    endian: Endianness,
+    limits: MatLimits,
+) -> MatrixView from { payload } fails { MatError } {
+    validate_matrix_payload_depth(payload, endian, limits, 0u32)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `MatrixView` Accessors
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn MatrixView.mx_class(m: MatrixView) -> MxClass { m.flags.mx_class }
+
+@inline(always)
+pub fn MatrixView.is_complex(m: MatrixView) -> bool { m.flags.complex }
+
+@inline(always)
+pub fn MatrixView.is_global(m: MatrixView) -> bool { m.flags.global }
+
+@inline(always)
+pub fn MatrixView.is_logical(m: MatrixView) -> bool { m.flags.logical }
+
+@inline(always)
+pub fn MatrixView.nzmax(m: MatrixView) -> u32 { m.flags.nzmax }
+
+/// Zero-alloc iterator over the N-D Fortran column-major dimensions (`i32`).
+@inline(always)
+pub fn MatrixView.dims(m: MatrixView) -> DimIter from { m } {
+    DimIter {
+        buf: m.payload,
+        endianness: m.endianness,
+        pos: m.dims_offset,
+        remaining: m.ndims,
+    }
+}
+
+/// Read dimension `index` (`0..m.ndims`) without allocating.
+pub fn MatrixView.dim_at(m: MatrixView, index: u32) -> i32 fails { MatError } {
+    if index >= m.ndims {
+        fail .IndexOutOfBounds { index: index.to_u64(), limit: m.ndims.to_u64() }
+    }
+    load_i32(m.payload, m.dims_offset + index.to_u64() * 4u64, m.endianness)
+}
+
+/// Borrow the real part (`pr`) of a dense numeric or logical matrix as a `NumericSliceView` (0 allocs).
+pub fn MatrixView.real_view(m: MatrixView) -> NumericSliceView from { m } fails { MatError } {
+    if m.is_empty {
+        fail .EmptyMatrix
+    }
+    if !m.flags.mx_class.is_numeric() {
+        fail .ClassMismatch { expected: .Double, actual: m.flags.mx_class }
+    }
+    NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: m.real_type,
+        data_offset: m.real_offset,
+        elem_count: m.real_len,
+    }
+}
+
+/// Borrow the optional imaginary part (`pi`) of a complex dense numeric matrix (0 allocs).
+pub fn MatrixView.imag_view(m: MatrixView) -> Option<NumericSliceView> from { m } fails { MatError } {
+    if m.is_empty {
+        fail .EmptyMatrix
+    }
+    if !m.flags.mx_class.is_numeric() {
+        fail .ClassMismatch { expected: .Double, actual: m.flags.mx_class }
+    }
+    if !m.has_imag {
+        return .None
+    }
+    .Some(NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: m.imag_type,
+        data_offset: m.imag_offset,
+        elem_count: m.imag_len,
+    })
+}
+
+// Convenience zero-alloc decoders directly on MatrixView
+pub fn MatrixView.decode_f64_into(m: MatrixView, mut dst: [f64]) -> u64 fails { MatError } {
+    m.real_view()?.decode_f64_into(mut dst)?
+}
+
+pub fn MatrixView.decode_imag_f64_into(m: MatrixView, mut dst: [f64]) -> u64 fails { MatError } {
+    let .Some(iv) = m.imag_view()? else { return 0u64 }
+    iv.decode_f64_into(mut dst)?
+}
+
+pub fn MatrixView.decode_f32_into(m: MatrixView, mut dst: [f32]) -> u64 fails { MatError } {
+    m.real_view()?.decode_f32_into(mut dst)?
+}
+
+pub fn MatrixView.decode_imag_f32_into(m: MatrixView, mut dst: [f32]) -> u64 fails { MatError } {
+    let .Some(iv) = m.imag_view()? else { return 0u64 }
+    iv.decode_f32_into(mut dst)?
+}
+
+pub fn MatrixView.decode_i64_into(m: MatrixView, mut dst: [i64]) -> u64 fails { MatError } {
+    m.real_view()?.decode_i64_into(mut dst)?
+}
+
+pub fn MatrixView.decode_u64_into(m: MatrixView, mut dst: [u64]) -> u64 fails { MatError } {
+    m.real_view()?.decode_u64_into(mut dst)?
+}
+
+pub fn MatrixView.decode_i32_into(m: MatrixView, mut dst: [i32]) -> u64 fails { MatError } {
+    m.real_view()?.decode_i32_into(mut dst)?
+}
+
+pub fn MatrixView.decode_u32_into(m: MatrixView, mut dst: [u32]) -> u64 fails { MatError } {
+    m.real_view()?.decode_u32_into(mut dst)?
+}
+
+pub fn MatrixView.decode_i16_into(m: MatrixView, mut dst: [i16]) -> u64 fails { MatError } {
+    m.real_view()?.decode_i16_into(mut dst)?
+}
+
+pub fn MatrixView.decode_u16_into(m: MatrixView, mut dst: [u16]) -> u64 fails { MatError } {
+    m.real_view()?.decode_u16_into(mut dst)?
+}
+
+pub fn MatrixView.decode_i8_into(m: MatrixView, mut dst: [i8]) -> u64 fails { MatError } {
+    m.real_view()?.decode_i8_into(mut dst)?
+}
+
+pub fn MatrixView.decode_u8_into(m: MatrixView, mut dst: [u8]) -> u64 fails { MatError } {
+    m.real_view()?.decode_u8_into(mut dst)?
+}
+
+pub fn MatrixView.decode_logical_into(m: MatrixView, mut dst: [bool]) -> u64 fails { MatError } {
+    m.real_view()?.decode_logical_into(mut dst)?
+}
+
+// Sparse CSC zero-alloc accessors
+pub fn MatrixView.sparse_nnz(m: MatrixView) -> u64 fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Sparse { fail .ClassMismatch { expected: .Sparse, actual: m.flags.mx_class } }
+    m.sparse_nnz_val
+}
+
+pub fn MatrixView.sparse_ir_view(m: MatrixView) -> NumericSliceView from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Sparse { fail .ClassMismatch { expected: .Sparse, actual: m.flags.mx_class } }
+    NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: .Int32,
+        data_offset: m.ir_offset,
+        elem_count: m.ir_len,
+    }
+}
+
+pub fn MatrixView.sparse_jc_view(m: MatrixView) -> NumericSliceView from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Sparse { fail .ClassMismatch { expected: .Sparse, actual: m.flags.mx_class } }
+    NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: .Int32,
+        data_offset: m.jc_offset,
+        elem_count: m.jc_len,
+    }
+}
+
+pub fn MatrixView.sparse_pr_view(m: MatrixView) -> NumericSliceView from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Sparse { fail .ClassMismatch { expected: .Sparse, actual: m.flags.mx_class } }
+    NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: m.real_type,
+        data_offset: m.real_offset,
+        elem_count: m.real_len,
+    }
+}
+
+pub fn MatrixView.sparse_pi_view(m: MatrixView) -> Option<NumericSliceView> from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Sparse { fail .ClassMismatch { expected: .Sparse, actual: m.flags.mx_class } }
+    if !m.has_imag { return .None }
+    .Some(NumericSliceView {
+        buf: m.payload,
+        endianness: m.endianness,
+        storage_type: m.imag_type,
+        data_offset: m.imag_offset,
+        elem_count: m.imag_len,
+    })
+}
+
+// Char zero-alloc accessors
+pub fn MatrixView.char_storage_type(m: MatrixView) -> DataType fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Char { fail .ClassMismatch { expected: .Char, actual: m.flags.mx_class } }
+    m.real_type
+}
+
+pub fn MatrixView.char_raw_bytes(m: MatrixView) -> [u8] from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Char { fail .ClassMismatch { expected: .Char, actual: m.flags.mx_class } }
+    m.payload[m.real_offset..m.real_offset + m.real_len]
+}
+
+// Cell & Struct zero-alloc child iterators
+@derive(Copy)
+pub struct CellElemIter {
+    priv payload: [u8],
+    priv endianness: Endianness,
+    priv pos: u64,
+    priv remaining: u64,
+    priv child_depth: u32,
+    priv limits: MatLimits,
+}
+
+pub fn MatrixView.cells(m: MatrixView) -> CellElemIter from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Cell { fail .ClassMismatch { expected: .Cell, actual: m.flags.mx_class } }
+    CellElemIter {
+        payload: m.payload,
+        endianness: m.endianness,
+        pos: m.children_offset,
+        remaining: m.total_elems,
+        child_depth: m.depth + 1u32,
+        limits: m.limits,
+    }
+}
+
+pub fn CellElemIter.next(mut it: CellElemIter) -> Option<MatrixView> from { it } fails { MatError } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let ctag: ElementTag = parse_element_tag(it.payload, it.pos, it.endianness, false)?
+    it.pos = ctag.next_offset
+    it.remaining -= 1u64
+    let cpay: [u8] = it.payload[ctag.data_offset..ctag.data_offset + ctag.data_len]
+    .Some(validate_matrix_payload_depth(cpay, it.endianness, it.limits, it.child_depth)?)
+}
+
+/// Borrow field name `field_idx` (`0..m.field_count`) of an `mxSTRUCT` or `mxOBJECT` (0 allocs).
+pub fn MatrixView.field_name_at(m: MatrixView, field_idx: u32) -> [u8] from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Struct && m.flags.mx_class != .Object {
+        fail .ClassMismatch { expected: .Struct, actual: m.flags.mx_class }
+    }
+    if field_idx >= m.field_count {
+        fail .IndexOutOfBounds { index: field_idx.to_u64(), limit: m.field_count.to_u64() }
+    }
+    let fnl: u64 = m.field_name_len.to_u64()
+    let off: u64 = m.field_names_offset + field_idx.to_u64() * fnl
+    trim_trailing_nul(m.payload[off..off + fnl])
+}
+
+@derive(Copy)
+pub struct StructFieldEntry {
+    pub elem_index: u64,
+    pub field_index: u32,
+    pub field_name: [u8],
+    pub value: MatrixView,
+}
+
+@derive(Copy)
+pub struct StructFieldIter {
+    priv payload: [u8],
+    priv endianness: Endianness,
+    priv field_names_offset: u64,
+    priv field_name_len: u32,
+    priv field_count: u32,
+    priv pos: u64,
+    priv total_elems: u64,
+    priv elem_idx: u64,
+    priv field_idx: u32,
+    priv child_depth: u32,
+    priv limits: MatLimits,
+}
+
+pub fn MatrixView.struct_fields(m: MatrixView) -> StructFieldIter from { m } fails { MatError } {
+    if m.is_empty { fail .EmptyMatrix }
+    if m.flags.mx_class != .Struct && m.flags.mx_class != .Object {
+        fail .ClassMismatch { expected: .Struct, actual: m.flags.mx_class }
+    }
+    StructFieldIter {
+        payload: m.payload,
+        endianness: m.endianness,
+        field_names_offset: m.field_names_offset,
+        field_name_len: m.field_name_len,
+        field_count: m.field_count,
+        pos: m.children_offset,
+        total_elems: m.total_elems,
+        elem_idx: 0u64,
+        field_idx: 0u32,
+        child_depth: m.depth + 1u32,
+        limits: m.limits,
+    }
+}
+
+pub fn StructFieldIter.next(mut it: StructFieldIter) -> Option<StructFieldEntry> from { it } fails { MatError } {
+    if it.field_count == 0u32 || it.elem_idx >= it.total_elems {
+        return .None
+    }
+    let e_idx: u64 = it.elem_idx
+    let f_idx: u32 = it.field_idx
+    let ctag: ElementTag = parse_element_tag(it.payload, it.pos, it.endianness, false)?
+    it.pos = ctag.next_offset
+    it.field_idx += 1u32
+    if it.field_idx >= it.field_count {
+        it.field_idx = 0u32
+        it.elem_idx += 1u64
+    }
+    let fnl: u64 = it.field_name_len.to_u64()
+    let foff: u64 = it.field_names_offset + f_idx.to_u64() * fnl
+    let fname: [u8] = trim_trailing_nul(it.payload[foff..foff + fnl])
+    let cpay: [u8] = it.payload[ctag.data_offset..ctag.data_offset + ctag.data_len]
+    let val: MatrixView = validate_matrix_payload_depth(cpay, it.endianness, it.limits, it.child_depth)?
+    .Some(StructFieldEntry {
+        elem_index: e_idx,
+        field_index: f_idx,
+        field_name: fname,
+        value: val,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `MatFileView` & `MatMatrixIter`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a validated MATLAB Level 5 `.mat` file buffer.
+@derive(Copy)
+pub struct MatFileView {
+    pub buf: [u8],
+    pub header: MatHeaderView,
+    pub element_count: u64,
+    pub matrix_count: u64,
+    pub compressed_count: u64,
+    pub limits: MatLimits,
+}
+
+/// Validate a `.mat` Level 5 header and all top-level Data Element tag framing with 0 heap allocations.
+pub fn MatFileView.parse(buf: [u8]) -> MatFileView from { buf } fails { MatError } {
+    MatFileView.parse_with_limits(buf, MatLimits.default())?
+}
+
+/// Validate a `.mat` Level 5 header and all top-level Data Element tag framing under `limits` (0 allocs).
+pub fn MatFileView.parse_with_limits(
+    buf: [u8],
+    limits: MatLimits,
+) -> MatFileView from { buf } fails { MatError } {
+    let header: MatHeaderView = MatHeaderView.parse(buf)?
+    let it: MatElementIter = MatElementIter.new(buf, header.endianness)
+    let elem_cnt: u64 = 0u64
+    let mat_cnt: u64 = 0u64
+    let comp_cnt: u64 = 0u64
+    loop {
+        let .Some(elem) = it.next()? else { break }
+        elem_cnt += 1u64
+        if elem.tag.data_type == .Matrix {
+            mat_cnt += 1u64
+        } else if elem.tag.data_type == .Compressed {
+            comp_cnt += 1u64
+        }
+    }
+    MatFileView {
+        buf,
+        header,
+        element_count: elem_cnt,
+        matrix_count: mat_cnt,
+        compressed_count: comp_cnt,
+        limits,
+    }
+}
+
+@inline(always)
+pub fn MatFileView.endianness(v: MatFileView) -> Endianness { v.header.endianness }
+
+/// Iterate every top-level raw Data Element (`miMATRIX`, `miCOMPRESSED`, etc.) with 0 allocs.
+@inline(always)
+pub fn MatFileView.elements(v: MatFileView) -> MatElementIter from { v } {
+    MatElementIter.new(v.buf, v.header.endianness)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over all uncompressed top-level `miMATRIX` views.
+@derive(Copy)
+pub struct MatMatrixIter {
+    priv elem_iter: MatElementIter,
+    priv limits: MatLimits,
+}
+
+@inline(always)
+pub fn MatFileView.matrices(v: MatFileView) -> MatMatrixIter from { v } {
+    MatMatrixIter {
+        elem_iter: MatElementIter.new(v.buf, v.header.endianness),
+        limits: v.limits,
+    }
+}
+
+pub fn MatMatrixIter.next(mut it: MatMatrixIter) -> Option<MatrixView> from { it } fails { MatError } {
+    loop {
+        let .Some(elem) = it.elem_iter.next()? else { return .None }
+        if elem.tag.data_type == .Matrix {
+            let mv: MatrixView = validate_matrix_payload_depth(elem.payload, elem.endianness, it.limits, 0u32)?
+            return .Some(mv)
+        }
+    }
+}
+
+/// Find an uncompressed top-level `MatrixView` by exact name bytes with 0 heap allocations.
+pub fn MatFileView.find_matrix(v: MatFileView, name: [u8]) -> Option<MatrixView> from { v } fails { MatError } {
+    let pos: u64 = MAT_HEADER_LEN
+    let n: u64 = v.buf.len()
+    while pos < n {
+        let tag: ElementTag = parse_element_tag(v.buf, pos, v.header.endianness, true)?
+        pos = tag.next_offset
+        if tag.data_type == .Matrix {
+            let pay: [u8] = v.buf[tag.data_offset..tag.data_offset + tag.data_len]
+            let mv: MatrixView = validate_matrix_payload_depth(pay, v.header.endianness, v.limits, 0u32)?
+            if !mv.is_empty && slice_eq(mv.name, name) {
+                return .Some(mv)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Character Decoding Helpers (UTF-8, UTF-16, UINT16, UTF-32, UINT8, INT8)
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10_FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        // U+FFFD replacement character
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+priv fn push_utf16_codepoint(mut units: Vec<u16>, cp: u32) {
+    if cp <= 0xFFFFu32 {
+        units.push(cp.to_u16())
+    } else if cp <= 0x10_FFFFu32 {
+        let adj: u32 = cp - 0x1_0000u32
+        units.push((0xD800u32 + (adj >> 10u32)).to_u16())
+        units.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+    } else {
+        units.push(0xFFFDu16)
+    }
+}
+
+/// Decode an `mxCHAR` `MatrixView` into `(utf8_text, utf16_code_units)`.
+pub fn MatrixView.decode_char(m: MatrixView) -> (str, Vec<u16>) fails { MatError } {
+    let raw: [u8] = m.char_raw_bytes()?
+    let storage: DataType = m.char_storage_type()?
+    match storage {
+        .Utf8 => {
+            let text: str = std.text.from_utf8_slice(raw) ?? {
+                fail .InvalidCharData { offset: m.real_offset }
+            }
+            let units: Vec<u16> = Vec.with_capacity<u16>(raw.len())
+            let cs: std.text.Chars = text.chars()
+            for cp in cs {
+                push_utf16_codepoint(mut units, cp)
+            }
+            (text, units)
+        }
+        .Utf16 | .UInt16 => {
+            let n: u64 = raw.len() / 2u64
+            let units: Vec<u16> = Vec.with_capacity<u16>(n)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let u: u16 = load_u16(raw, i * 2u64, m.endianness)
+                units.push(u)
+                if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < n {
+                    let lo: u16 = load_u16(raw, (i + 1u64) * 2u64, m.endianness)
+                    if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                        units.push(lo)
+                        let cp: u32 = 0x1_0000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                        push_utf8_codepoint(mut out, cp)
+                        i += 2u64
+                        continue
+                    }
+                    push_utf8_codepoint(mut out, 0xFFFDu32)
+                } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+                    push_utf8_codepoint(mut out, 0xFFFDu32)
+                } else {
+                    push_utf8_codepoint(mut out, u.to_u32())
+                }
+                i += 1u64
+            }
+            let text: str = out.to_str() ?? ""
+            (text, units)
+        }
+        .Utf32 => {
+            let n: u64 = raw.len() / 4u64
+            let units: Vec<u16> = Vec.with_capacity<u16>(n)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let cp: u32 = load_u32(raw, i * 4u64, m.endianness)
+                if cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                    push_utf8_codepoint(mut out, 0xFFFDu32)
+                    units.push(0xFFFDu16)
+                } else {
+                    push_utf8_codepoint(mut out, cp)
+                    push_utf16_codepoint(mut units, cp)
+                }
+                i += 1u64
+            }
+            let text: str = out.to_str() ?? ""
+            (text, units)
+        }
+        .UInt8 | .Int8 => {
+            let n: u64 = raw.len()
+            let units: Vec<u16> = Vec.with_capacity<u16>(n)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = raw[i]
+                units.push(b.to_u16())
+                push_utf8_codepoint(mut out, b.to_u32())
+                i += 1u64
+            }
+            let text: str = out.to_str() ?? ""
+            (text, units)
+        }
+        _ => fail .InvalidCharData { offset: m.real_offset },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Owned `MatFile` / `MatArray` / `MatData` Tree (Uncompressed + ZLIB)
+// ---------------------------------------------------------------------------
+
+/// Owned typed numeric array payload (column-major Fortran order; real + optional imag).
+@derive(Eq, Show)
+pub enum NumericData {
+    Double { pub real: Vec<f64>, pub imag: Option<Vec<f64>> }
+    Single { pub real: Vec<f32>, pub imag: Option<Vec<f32>> }
+    Int8 { pub real: Vec<i8>, pub imag: Option<Vec<i8>> }
+    UInt8 { pub real: Vec<u8>, pub imag: Option<Vec<u8>> }
+    Int16 { pub real: Vec<i16>, pub imag: Option<Vec<i16>> }
+    UInt16 { pub real: Vec<u16>, pub imag: Option<Vec<u16>> }
+    Int32 { pub real: Vec<i32>, pub imag: Option<Vec<i32>> }
+    UInt32 { pub real: Vec<u32>, pub imag: Option<Vec<u32>> }
+    Int64 { pub real: Vec<i64>, pub imag: Option<Vec<i64>> }
+    UInt64 { pub real: Vec<u64>, pub imag: Option<Vec<u64>> }
+}
+
+/// Owned Compressed Sparse Column (CSC) payload of an `mxSPARSE` matrix.
+@derive(Eq, Show)
+pub struct SparseData {
+    pub nzmax: u32,
+    pub is_logical: bool,
+    pub ir: Vec<i32>,
+    pub jc: Vec<i32>,
+    pub real: Vec<f64>,
+    pub imag: Option<Vec<f64>>,
+}
+
+/// Owned payload of an `mxSTRUCT` or `mxOBJECT` array.
+/// Field values are stored in element-major order: `fields[elem_idx * field_names.len() + field_idx]`.
+@derive(Eq, Show)
+pub struct StructData {
+    pub class_name: Option<str>,
+    pub field_names: Vec<str>,
+    pub fields: Vec<MatArray>,
+}
+
+/// Owned payload of any MATLAB Level 5 `mxArray`.
+@derive(Eq, Show)
+pub enum MatData {
+    Empty
+    Numeric { pub data: NumericData }
+    Logical { pub data: Vec<bool> }
+    Char { pub text: str, pub code_units: Vec<u16> }
+    Sparse { pub data: SparseData }
+    Cell { pub elements: Vec<MatArray> }
+    Struct { pub data: StructData }
+}
+
+/// Owned representation of a MATLAB Level 5 `mxArray` (`miMATRIX`).
+@derive(Eq, Show)
+pub struct MatArray {
+    pub name: str,
+    pub dims: Vec<i32>,
+    pub flags: ArrayFlags,
+    pub is_empty: bool,
+    pub data: MatData,
+}
+
+/// Owned representation of a parsed MATLAB Level 5 `.mat` file (header + all arrays,
+/// transparently handling both uncompressed `miMATRIX` and ZLIB `miCOMPRESSED` elements).
+@derive(Eq, Show)
+pub struct MatFile {
+    pub header: MatHeader,
+    pub arrays: Vec<MatArray>,
+}
+
+// Materialize NumericSliceView into owned typed Vec<T>
+priv fn materialize_f64(v: NumericSliceView) -> Vec<f64> fails { MatError } {
+    let out: Vec<f64> = Vec.filled<f64>(v.elem_count, 0.0f64)
+    let _ = v.decode_f64_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_f32(v: NumericSliceView) -> Vec<f32> fails { MatError } {
+    let out: Vec<f32> = Vec.filled<f32>(v.elem_count, 0.0f32)
+    let _ = v.decode_f32_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_i64(v: NumericSliceView) -> Vec<i64> fails { MatError } {
+    let out: Vec<i64> = Vec.filled<i64>(v.elem_count, 0i64)
+    let _ = v.decode_i64_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_u64(v: NumericSliceView) -> Vec<u64> fails { MatError } {
+    let out: Vec<u64> = Vec.filled<u64>(v.elem_count, 0u64)
+    let _ = v.decode_u64_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_i32(v: NumericSliceView) -> Vec<i32> fails { MatError } {
+    let out: Vec<i32> = Vec.filled<i32>(v.elem_count, 0i32)
+    let _ = v.decode_i32_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_u32(v: NumericSliceView) -> Vec<u32> fails { MatError } {
+    let out: Vec<u32> = Vec.filled<u32>(v.elem_count, 0u32)
+    let _ = v.decode_u32_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_i16(v: NumericSliceView) -> Vec<i16> fails { MatError } {
+    let out: Vec<i16> = Vec.filled<i16>(v.elem_count, 0i16)
+    let _ = v.decode_i16_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_u16(v: NumericSliceView) -> Vec<u16> fails { MatError } {
+    let out: Vec<u16> = Vec.filled<u16>(v.elem_count, 0u16)
+    let _ = v.decode_u16_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_i8(v: NumericSliceView) -> Vec<i8> fails { MatError } {
+    let out: Vec<i8> = Vec.filled<i8>(v.elem_count, 0i8)
+    let _ = v.decode_i8_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_u8(v: NumericSliceView) -> Vec<u8> fails { MatError } {
+    let out: Vec<u8> = Vec.filled<u8>(v.elem_count, 0u8)
+    let _ = v.decode_u8_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+priv fn materialize_logical(v: NumericSliceView) -> Vec<bool> fails { MatError } {
+    let out: Vec<bool> = Vec.filled<bool>(v.elem_count, false)
+    let _ = v.decode_logical_into(mut out.items.slice_mut(0u64, v.elem_count))?
+    out
+}
+
+/// Convert any validated `MatrixView` into an owned `MatArray`.
+pub fn MatArray.from_view(m: MatrixView) -> MatArray fails { MatError } {
+    if m.is_empty {
+        return MatArray {
+            name: "",
+            dims: [],
+            flags: m.flags,
+            is_empty: true,
+            data: .Empty,
+        }
+    }
+    let name: str = std.text.from_utf8_slice(m.name) ?? {
+        fail .InvalidName { offset: 0u64 }
+    }
+    let dims: Vec<i32> = Vec.with_capacity<i32>(m.ndims.to_u64())
+    let dit: DimIter = m.dims()
+    loop {
+        let .Some(d) = dit.next() else { break }
+        dims.push(d)
+    }
+
+    let data: MatData = if m.flags.logical && m.flags.mx_class != .Sparse {
+        let rv: NumericSliceView = m.real_view()?
+        .Logical { data: materialize_logical(rv)? }
+    } else {
+        match m.flags.mx_class {
+            .Double => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<f64> = materialize_f64(rv)?
+                let imag: Option<Vec<f64>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_f64(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Double { real, imag } }
+            }
+            .Single => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<f32> = materialize_f32(rv)?
+                let imag: Option<Vec<f32>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_f32(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Single { real, imag } }
+            }
+            .Int8 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<i8> = materialize_i8(rv)?
+                let imag: Option<Vec<i8>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_i8(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Int8 { real, imag } }
+            }
+            .UInt8 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<u8> = materialize_u8(rv)?
+                let imag: Option<Vec<u8>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_u8(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .UInt8 { real, imag } }
+            }
+            .Int16 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<i16> = materialize_i16(rv)?
+                let imag: Option<Vec<i16>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_i16(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Int16 { real, imag } }
+            }
+            .UInt16 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<u16> = materialize_u16(rv)?
+                let imag: Option<Vec<u16>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_u16(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .UInt16 { real, imag } }
+            }
+            .Int32 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<i32> = materialize_i32(rv)?
+                let imag: Option<Vec<i32>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_i32(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Int32 { real, imag } }
+            }
+            .UInt32 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<u32> = materialize_u32(rv)?
+                let imag: Option<Vec<u32>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_u32(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .UInt32 { real, imag } }
+            }
+            .Int64 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<i64> = materialize_i64(rv)?
+                let imag: Option<Vec<i64>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_i64(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .Int64 { real, imag } }
+            }
+            .UInt64 => {
+                let rv: NumericSliceView = m.real_view()?
+                let real: Vec<u64> = materialize_u64(rv)?
+                let imag: Option<Vec<u64>> = match m.imag_view()? {
+                    .Some(iv) => .Some(materialize_u64(iv)?),
+                    .None => .None,
+                }
+                .Numeric { data: .UInt64 { real, imag } }
+            }
+            .Char => {
+                let (text, code_units): (str, Vec<u16>) = m.decode_char()?
+                .Char { text, code_units }
+            }
+            .Sparse => {
+                let ir: Vec<i32> = materialize_i32(m.sparse_ir_view()?)?
+                let jc: Vec<i32> = materialize_i32(m.sparse_jc_view()?)?
+                let real: Vec<f64> = materialize_f64(m.sparse_pr_view()?)?
+                let imag: Option<Vec<f64>> = match m.sparse_pi_view()? {
+                    .Some(piv) => .Some(materialize_f64(piv)?),
+                    .None => .None,
+                }
+                .Sparse {
+                    data: SparseData {
+                        nzmax: m.flags.nzmax,
+                        is_logical: m.flags.logical,
+                        ir,
+                        jc,
+                        real,
+                        imag,
+                    },
+                }
+            }
+            .Cell => {
+                let elements: Vec<MatArray> = Vec.with_capacity<MatArray>(m.total_elems)
+                let cit: CellElemIter = m.cells()?
+                loop {
+                    let .Some(cmv) = cit.next()? else { break }
+                    elements.push(MatArray.from_view(cmv)?)
+                }
+                .Cell { elements }
+            }
+            .Struct | .Object => {
+                let class_name: Option<str> = if m.flags.mx_class == .Object {
+                    let cn: str = std.text.from_utf8_slice(m.class_name) ?? ""
+                    .Some(cn)
+                } else {
+                    .None
+                }
+                let field_names: Vec<str> = Vec.with_capacity<str>(m.field_count.to_u64())
+                let fi: u32 = 0u32
+                while fi < m.field_count {
+                    let fn_bytes: [u8] = m.field_name_at(fi)?
+                    let fn_str: str = std.text.from_utf8_slice(fn_bytes) ?? ""
+                    field_names.push(fn_str)
+                    fi += 1u32
+                }
+                let total_fields: u64 = m.total_elems * m.field_count.to_u64()
+                let fields: Vec<MatArray> = Vec.with_capacity<MatArray>(total_fields)
+                let sfit: StructFieldIter = m.struct_fields()?
+                loop {
+                    let .Some(entry) = sfit.next()? else { break }
+                    fields.push(MatArray.from_view(entry.value)?)
+                }
+                .Struct {
+                    data: StructData { class_name, field_names, fields },
+                }
+            }
+        }
+    }
+
+    MatArray { name, dims, flags: m.flags, is_empty: false, data }
+}
+
+/// Parse an entire MATLAB Level 5 `.mat` buffer (both uncompressed `miMATRIX` and
+/// ZLIB `miCOMPRESSED` elements) under default `MatLimits`.
+pub fn MatFile.parse(buf: [u8]) -> MatFile fails { MatError } {
+    MatFile.parse_with_limits(buf, MatLimits.default())?
+}
+
+/// Parse an entire MATLAB Level 5 `.mat` buffer under explicit anti-zip-bomb `limits`.
+pub fn MatFile.parse_with_limits(buf: [u8], limits: MatLimits) -> MatFile fails { MatError } {
+    let fview: MatFileView = MatFileView.parse_with_limits(buf, limits)?
+    let header: MatHeader = MatHeader.from_view(fview.header)
+    let arrays: Vec<MatArray> = Vec.with_capacity<MatArray>(fview.matrix_count + fview.compressed_count)
+    let scratch: Vec<u8> = []
+    let it: MatElementIter = fview.elements()
+    loop {
+        let .Some(elem) = it.next()? else { break }
+        if elem.tag.data_type == .Matrix {
+            let mv: MatrixView = validate_matrix_payload_depth(elem.payload, elem.endianness, limits, 0u32)?
+            arrays.push(MatArray.from_view(mv)?)
+        } else if elem.tag.data_type == .Compressed {
+            let _ = decompress_compressed_element_into(elem, limits, mut scratch)?
+            let mv: MatrixView = MatrixView.parse_with_limits(scratch.view_of(), elem.endianness, limits)?
+            arrays.push(MatArray.from_view(mv)?)
+        }
+    }
+    MatFile { header, arrays }
+}
+
+/// Look up a top-level array by exact name (case-sensitive) without cloning.
+pub fn MatFile.find_by_name(f: MatFile, name: str) -> Option<view MatArray> from { f } {
+    let i: u64 = 0u64
+    let n: u64 = f.arrays.len()
+    while i < n {
+        if f.arrays[i].name == name {
+            return f.arrays.get_view(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a field value in a `StructData` for element `elem_idx` by field name without cloning.
+pub fn StructData.get_field(s: StructData, elem_idx: u64, field_name: str) -> Option<view MatArray> from { s } {
+    let nf: u64 = s.field_names.len()
+    let fi: u64 = 0u64
+    while fi < nf {
+        if s.field_names[fi] == field_name {
+            let pos: u64 = elem_idx * nf + fi
+            if pos < s.fields.len() {
+                return s.fields.get_view(pos)
+            }
+            return .None
+        }
+        fi += 1u64
+    }
+    .None
+}

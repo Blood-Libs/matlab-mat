@@ -1,0 +1,18 @@
+/// Pure Blood zero-allocation binary codec for MathWorks MATLAB Level 5 (`.mat`)
+/// scientific N-D array datasets: 128-byte header with full Little-Endian (`"IM"`) and
+/// Big-Endian (`"MI"`) support, all 14 `mi*` data types, Normal & Small Data Elements
+/// (SDE), RFC 1950 ZLIB / RFC 1951 DEFLATE `miCOMPRESSED` streams with anti-zip-bomb
+/// `MatLimits`, complete `miMATRIX` (`mxArray`) support across numeric (real & complex
+/// with automatic MATLAB type-downcasting widening), `mxLOGICAL`, `mxCHAR` (UTF-8 /
+/// UTF-16 / UTF-32 / UINT16), `mxSPARSE` (CSC real & complex), recursive `mxCELL`,
+/// `mxSTRUCT` and `mxOBJECT` (guarded by `MAX_DEPTH = 32`), `@budget(max_heap_allocs: 0)`
+/// zero-allocation streaming views (`MatFileView`, `MatElementIter`, `MatrixView`,
+/// `NumericSliceView`, `decode_*_into`), and canonical Level 5 `.mat` writer (`MatWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "matlab_mat"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

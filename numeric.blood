@@ -1,0 +1,957 @@
+/// Zero-allocation numeric subelement view (`NumericSliceView`), bulk `decode_*_into`
+/// decoders, random-access `get_*` getters, and `@derive(Copy)` streaming iterators
+/// (`NumF64Iter`, `NumF32Iter`, `NumI64Iter`, `NumU64Iter`, `NumI32Iter`, `NumU32Iter`,
+/// `NumI16Iter`, `NumU16Iter`, `NumI8Iter`, `NumU8Iter`) with full Little-Endian (`"IM"`)
+/// and Big-Endian (`"MI"`) support and automatic MATLAB numeric type-downcasting widening.
+///
+/// Every view, decoder, and iterator in this file executes with 0 heap allocations
+/// (`@budget(max_heap_allocs: 0)`).
+namespace matlab_mat
+
+/// Zero-allocation `@derive(Copy)` view over a validated MATLAB numeric data subelement
+/// (`pr` real part, `pi` imaginary part, or sparse `ir`/`jc`/`pr`/`pi`).
+@derive(Copy)
+pub struct NumericSliceView {
+    pub buf: [u8],
+    pub endianness: Endianness,
+    pub storage_type: DataType,
+    pub data_offset: u64,
+    pub elem_count: u64,
+}
+
+/// Number of numeric elements stored in this view.
+@inline(always)
+pub fn NumericSliceView.len(v: NumericSliceView) -> u64 {
+    v.elem_count
+}
+
+/// Whether the view contains zero elements.
+@inline(always)
+pub fn NumericSliceView.is_empty(v: NumericSliceView) -> bool {
+    v.elem_count == 0u64
+}
+
+/// Borrow the contiguous raw wire bytes of this numeric subelement (0 copy, 0 alloc).
+@inline(always)
+pub fn NumericSliceView.raw_bytes(v: NumericSliceView) -> [u8] from { v } {
+    let byte_len: u64 = v.elem_count * v.storage_type.unit_size()
+    v.buf[v.data_offset..v.data_offset + byte_len]
+}
+
+// ---------------------------------------------------------------------------
+// Internal Single-Element Widening Loaders (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn load_widened_f64(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> f64 fails { MatError } {
+    match storage {
+        .Double => load_f64(buf, at, endian),
+        .Single => load_f32(buf, at, endian).to_f64(),
+        .Int8 => load_i8(buf, at).to_f64(),
+        .UInt8 => buf[at].to_f64(),
+        .Int16 => load_i16(buf, at, endian).to_f64(),
+        .UInt16 => load_u16(buf, at, endian).to_f64(),
+        .Int32 => load_i32(buf, at, endian).to_f64(),
+        .UInt32 => load_u32(buf, at, endian).to_f64(),
+        .Int64 => load_i64(buf, at, endian).to_f64(),
+        .UInt64 => load_u64(buf, at, endian).to_f64(),
+        _ => fail .IncompatibleStorageType { mx_class: .Double, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_f32(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> f32 fails { MatError } {
+    match storage {
+        .Single => load_f32(buf, at, endian),
+        .Int8 => load_i8(buf, at).to_f32(),
+        .UInt8 => buf[at].to_f32(),
+        .Int16 => load_i16(buf, at, endian).to_f32(),
+        .UInt16 => load_u16(buf, at, endian).to_f32(),
+        .Int32 => load_i32(buf, at, endian).to_f32(),
+        .UInt32 => load_u32(buf, at, endian).to_f32(),
+        _ => fail .IncompatibleStorageType { mx_class: .Single, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_i64(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> i64 fails { MatError } {
+    match storage {
+        .Int64 => load_i64(buf, at, endian),
+        .Int8 => load_i8(buf, at).to_i64(),
+        .UInt8 => buf[at].to_i64(),
+        .Int16 => load_i16(buf, at, endian).to_i64(),
+        .UInt16 => load_u16(buf, at, endian).to_i64(),
+        .Int32 => load_i32(buf, at, endian).to_i64(),
+        .UInt32 => load_u32(buf, at, endian).to_i64(),
+        _ => fail .IncompatibleStorageType { mx_class: .Int64, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_u64(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> u64 fails { MatError } {
+    match storage {
+        .UInt64 => load_u64(buf, at, endian),
+        .Int8 => load_i8(buf, at).to_u64(),
+        .UInt8 => buf[at].to_u64(),
+        .Int16 => load_i16(buf, at, endian).to_u64(),
+        .UInt16 => load_u16(buf, at, endian).to_u64(),
+        .Int32 => load_i32(buf, at, endian).to_u64(),
+        .UInt32 => load_u32(buf, at, endian).to_u64(),
+        _ => fail .IncompatibleStorageType { mx_class: .UInt64, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_i32(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> i32 fails { MatError } {
+    match storage {
+        .Int32 => load_i32(buf, at, endian),
+        .Int8 => load_i8(buf, at).to_i32(),
+        .UInt8 => buf[at].to_i32(),
+        .Int16 => load_i16(buf, at, endian).to_i32(),
+        .UInt16 => load_u16(buf, at, endian).to_i32(),
+        _ => fail .IncompatibleStorageType { mx_class: .Int32, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_u32(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> u32 fails { MatError } {
+    match storage {
+        .UInt32 => load_u32(buf, at, endian),
+        .UInt8 => buf[at].to_u32(),
+        .Int16 => load_i16(buf, at, endian).to_u32(),
+        .UInt16 => load_u16(buf, at, endian).to_u32(),
+        _ => fail .IncompatibleStorageType { mx_class: .UInt32, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_i16(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> i16 fails { MatError } {
+    match storage {
+        .Int16 => load_i16(buf, at, endian),
+        .Int8 => load_i8(buf, at).to_i16(),
+        .UInt8 => buf[at].to_i16(),
+        _ => fail .IncompatibleStorageType { mx_class: .Int16, storage },
+    }
+}
+
+@inline(always)
+priv fn load_widened_u16(buf: [u8], at: u64, storage: DataType, endian: Endianness) -> u16 fails { MatError } {
+    match storage {
+        .UInt16 => load_u16(buf, at, endian),
+        .UInt8 => buf[at].to_u16(),
+        _ => fail .IncompatibleStorageType { mx_class: .UInt16, storage },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Random-Access Getters
+// ---------------------------------------------------------------------------
+
+pub fn NumericSliceView.get_f64(v: NumericSliceView, index: u64) -> f64 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_f64(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_f32(v: NumericSliceView, index: u64) -> f32 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_f32(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_i64(v: NumericSliceView, index: u64) -> i64 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_i64(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_u64(v: NumericSliceView, index: u64) -> u64 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_u64(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_i32(v: NumericSliceView, index: u64) -> i32 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_i32(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_u32(v: NumericSliceView, index: u64) -> u32 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_u32(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_i16(v: NumericSliceView, index: u64) -> i16 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_i16(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_u16(v: NumericSliceView, index: u64) -> u16 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    let at: u64 = v.data_offset + index * v.storage_type.unit_size()
+    load_widened_u16(v.buf, at, v.storage_type, v.endianness)?
+}
+
+pub fn NumericSliceView.get_i8(v: NumericSliceView, index: u64) -> i8 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    if v.storage_type != .Int8 {
+        fail .IncompatibleStorageType { mx_class: .Int8, storage: v.storage_type }
+    }
+    load_i8(v.buf, v.data_offset + index)
+}
+
+pub fn NumericSliceView.get_u8(v: NumericSliceView, index: u64) -> u8 fails { MatError } {
+    if index >= v.elem_count {
+        fail .IndexOutOfBounds { index, limit: v.elem_count }
+    }
+    if v.storage_type != .UInt8 {
+        fail .IncompatibleStorageType { mx_class: .UInt8, storage: v.storage_type }
+    }
+    v.buf[v.data_offset + index]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Bulk Decoders (`decode_*_into`)
+// ---------------------------------------------------------------------------
+
+/// Decode all elements into `dst` as `f64` (widening downcast storage types automatically).
+pub fn NumericSliceView.decode_f64_into(v: NumericSliceView, mut dst: [f64]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    match v.storage_type {
+        .Double => {
+            if v.endianness == .Little {
+                while i < n {
+                    dst[i] = std.f64.from_bits(std.bytes.load_u64_le(v.buf, off + i * 8u64))
+                    i += 1u64
+                }
+            } else {
+                while i < n {
+                    dst[i] = std.f64.from_bits(std.bytes.load_u64_be(v.buf, off + i * 8u64))
+                    i += 1u64
+                }
+            }
+        }
+        .Single => {
+            while i < n {
+                dst[i] = load_f32(v.buf, off + i * 4u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .Int8 => {
+            while i < n {
+                dst[i] = load_i8(v.buf, off + i).to_f64()
+                i += 1u64
+            }
+        }
+        .UInt8 => {
+            while i < n {
+                dst[i] = v.buf[off + i].to_f64()
+                i += 1u64
+            }
+        }
+        .Int16 => {
+            while i < n {
+                dst[i] = load_i16(v.buf, off + i * 2u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .UInt16 => {
+            while i < n {
+                dst[i] = load_u16(v.buf, off + i * 2u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .Int32 => {
+            while i < n {
+                dst[i] = load_i32(v.buf, off + i * 4u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .UInt32 => {
+            while i < n {
+                dst[i] = load_u32(v.buf, off + i * 4u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .Int64 => {
+            while i < n {
+                dst[i] = load_i64(v.buf, off + i * 8u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        .UInt64 => {
+            while i < n {
+                dst[i] = load_u64(v.buf, off + i * 8u64, v.endianness).to_f64()
+                i += 1u64
+            }
+        }
+        _ => fail .IncompatibleStorageType { mx_class: .Double, storage: v.storage_type },
+    }
+    n
+}
+
+/// Decode all elements into `dst` as `f32` (widening downcast storage types automatically).
+pub fn NumericSliceView.decode_f32_into(v: NumericSliceView, mut dst: [f32]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    match v.storage_type {
+        .Single => {
+            if v.endianness == .Little {
+                while i < n {
+                    dst[i] = std.f32.from_bits(std.bytes.load_u32_le(v.buf, off + i * 4u64))
+                    i += 1u64
+                }
+            } else {
+                while i < n {
+                    dst[i] = std.f32.from_bits(std.bytes.load_u32_be(v.buf, off + i * 4u64))
+                    i += 1u64
+                }
+            }
+        }
+        .Int8 => {
+            while i < n {
+                dst[i] = load_i8(v.buf, off + i).to_f32()
+                i += 1u64
+            }
+        }
+        .UInt8 => {
+            while i < n {
+                dst[i] = v.buf[off + i].to_f32()
+                i += 1u64
+            }
+        }
+        .Int16 => {
+            while i < n {
+                dst[i] = load_i16(v.buf, off + i * 2u64, v.endianness).to_f32()
+                i += 1u64
+            }
+        }
+        .UInt16 => {
+            while i < n {
+                dst[i] = load_u16(v.buf, off + i * 2u64, v.endianness).to_f32()
+                i += 1u64
+            }
+        }
+        .Int32 => {
+            while i < n {
+                dst[i] = load_i32(v.buf, off + i * 4u64, v.endianness).to_f32()
+                i += 1u64
+            }
+        }
+        .UInt32 => {
+            while i < n {
+                dst[i] = load_u32(v.buf, off + i * 4u64, v.endianness).to_f32()
+                i += 1u64
+            }
+        }
+        _ => fail .IncompatibleStorageType { mx_class: .Single, storage: v.storage_type },
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_i64_into(v: NumericSliceView, mut dst: [i64]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_widened_i64(v.buf, off + i * step, v.storage_type, v.endianness)?
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_u64_into(v: NumericSliceView, mut dst: [u64]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_widened_u64(v.buf, off + i * step, v.storage_type, v.endianness)?
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_i32_into(v: NumericSliceView, mut dst: [i32]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    match v.storage_type {
+        .Int32 => {
+            while i < n {
+                dst[i] = load_i32(v.buf, off + i * 4u64, v.endianness)
+                i += 1u64
+            }
+        }
+        .Int8 => {
+            while i < n {
+                dst[i] = load_i8(v.buf, off + i).to_i32()
+                i += 1u64
+            }
+        }
+        .UInt8 => {
+            while i < n {
+                dst[i] = v.buf[off + i].to_i32()
+                i += 1u64
+            }
+        }
+        .Int16 => {
+            while i < n {
+                dst[i] = load_i16(v.buf, off + i * 2u64, v.endianness).to_i32()
+                i += 1u64
+            }
+        }
+        .UInt16 => {
+            while i < n {
+                dst[i] = load_u16(v.buf, off + i * 2u64, v.endianness).to_i32()
+                i += 1u64
+            }
+        }
+        _ => fail .IncompatibleStorageType { mx_class: .Int32, storage: v.storage_type },
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_u32_into(v: NumericSliceView, mut dst: [u32]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_widened_u32(v.buf, off + i * step, v.storage_type, v.endianness)?
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_i16_into(v: NumericSliceView, mut dst: [i16]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_widened_i16(v.buf, off + i * step, v.storage_type, v.endianness)?
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_u16_into(v: NumericSliceView, mut dst: [u16]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_widened_u16(v.buf, off + i * step, v.storage_type, v.endianness)?
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_i8_into(v: NumericSliceView, mut dst: [i8]) -> u64 fails { MatError } {
+    if v.storage_type != .Int8 {
+        fail .IncompatibleStorageType { mx_class: .Int8, storage: v.storage_type }
+    }
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_i8(v.buf, off + i)
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_u8_into(v: NumericSliceView, mut dst: [u8]) -> u64 fails { MatError } {
+    if v.storage_type != .UInt8 {
+        fail .IncompatibleStorageType { mx_class: .UInt8, storage: v.storage_type }
+    }
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = v.buf[off + i]
+        i += 1u64
+    }
+    n
+}
+
+pub fn NumericSliceView.decode_logical_into(v: NumericSliceView, mut dst: [bool]) -> u64 fails { MatError } {
+    let n: u64 = v.elem_count
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let step: u64 = v.storage_type.unit_size()
+    let off: u64 = v.data_offset
+    let i: u64 = 0u64
+    while i < n {
+        let val: f64 = load_widened_f64(v.buf, off + i * step, v.storage_type, v.endianness)?
+        dst[i] = val != 0.0f64
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Streaming Iterators (`Num*Iter`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NumF64Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_f64(v: NumericSliceView) -> NumF64Iter from { v } fails { MatError } {
+    if !v.storage_type.is_numeric() {
+        fail .IncompatibleStorageType { mx_class: .Double, storage: v.storage_type }
+    }
+    NumF64Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumF64Iter.remaining(it: NumF64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn NumF64Iter.next(mut it: NumF64Iter) -> Option<f64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: f64 = match it.storage_type {
+        .Double => load_f64(it.buf, at, it.endianness),
+        .Single => load_f32(it.buf, at, it.endianness).to_f64(),
+        .Int8 => load_i8(it.buf, at).to_f64(),
+        .UInt8 => it.buf[at].to_f64(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_f64(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_f64(),
+        .Int32 => load_i32(it.buf, at, it.endianness).to_f64(),
+        .UInt32 => load_u32(it.buf, at, it.endianness).to_f64(),
+        .Int64 => load_i64(it.buf, at, it.endianness).to_f64(),
+        .UInt64 => load_u64(it.buf, at, it.endianness).to_f64(),
+        _ => 0.0f64,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumF32Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_f32(v: NumericSliceView) -> NumF32Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.Single, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .Single, storage: v.storage_type }
+    }
+    NumF32Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumF32Iter.remaining(it: NumF32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn NumF32Iter.next(mut it: NumF32Iter) -> Option<f32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: f32 = match it.storage_type {
+        .Single => load_f32(it.buf, at, it.endianness),
+        .Int8 => load_i8(it.buf, at).to_f32(),
+        .UInt8 => it.buf[at].to_f32(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_f32(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_f32(),
+        .Int32 => load_i32(it.buf, at, it.endianness).to_f32(),
+        .UInt32 => load_u32(it.buf, at, it.endianness).to_f32(),
+        _ => 0.0f32,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumI64Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_i64(v: NumericSliceView) -> NumI64Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.Int64, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .Int64, storage: v.storage_type }
+    }
+    NumI64Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumI64Iter.next(mut it: NumI64Iter) -> Option<i64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: i64 = match it.storage_type {
+        .Int64 => load_i64(it.buf, at, it.endianness),
+        .Int8 => load_i8(it.buf, at).to_i64(),
+        .UInt8 => it.buf[at].to_i64(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_i64(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_i64(),
+        .Int32 => load_i32(it.buf, at, it.endianness).to_i64(),
+        .UInt32 => load_u32(it.buf, at, it.endianness).to_i64(),
+        _ => 0i64,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumU64Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_u64(v: NumericSliceView) -> NumU64Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.UInt64, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .UInt64, storage: v.storage_type }
+    }
+    NumU64Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumU64Iter.next(mut it: NumU64Iter) -> Option<u64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: u64 = match it.storage_type {
+        .UInt64 => load_u64(it.buf, at, it.endianness),
+        .Int8 => load_i8(it.buf, at).to_u64(),
+        .UInt8 => it.buf[at].to_u64(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_u64(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_u64(),
+        .Int32 => load_i32(it.buf, at, it.endianness).to_u64(),
+        .UInt32 => load_u32(it.buf, at, it.endianness).to_u64(),
+        _ => 0u64,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumI32Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_i32(v: NumericSliceView) -> NumI32Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.Int32, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .Int32, storage: v.storage_type }
+    }
+    NumI32Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumI32Iter.next(mut it: NumI32Iter) -> Option<i32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: i32 = match it.storage_type {
+        .Int32 => load_i32(it.buf, at, it.endianness),
+        .Int8 => load_i8(it.buf, at).to_i32(),
+        .UInt8 => it.buf[at].to_i32(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_i32(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_i32(),
+        _ => 0i32,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumU32Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_u32(v: NumericSliceView) -> NumU32Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.UInt32, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .UInt32, storage: v.storage_type }
+    }
+    NumU32Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumU32Iter.next(mut it: NumU32Iter) -> Option<u32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: u32 = match it.storage_type {
+        .UInt32 => load_u32(it.buf, at, it.endianness),
+        .UInt8 => it.buf[at].to_u32(),
+        .Int16 => load_i16(it.buf, at, it.endianness).to_u32(),
+        .UInt16 => load_u16(it.buf, at, it.endianness).to_u32(),
+        _ => 0u32,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumI16Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_i16(v: NumericSliceView) -> NumI16Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.Int16, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .Int16, storage: v.storage_type }
+    }
+    NumI16Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumI16Iter.next(mut it: NumI16Iter) -> Option<i16> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: i16 = match it.storage_type {
+        .Int16 => load_i16(it.buf, at, it.endianness),
+        .Int8 => load_i8(it.buf, at).to_i16(),
+        .UInt8 => it.buf[at].to_i16(),
+        _ => 0i16,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumU16Iter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv storage_type: DataType,
+    priv step: u64,
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_u16(v: NumericSliceView) -> NumU16Iter from { v } fails { MatError } {
+    if !data_type_compatible_for_class(.UInt16, v.storage_type) {
+        fail .IncompatibleStorageType { mx_class: .UInt16, storage: v.storage_type }
+    }
+    NumU16Iter {
+        buf: v.buf,
+        endianness: v.endianness,
+        storage_type: v.storage_type,
+        step: v.storage_type.unit_size(),
+        pos: v.data_offset,
+        remaining: v.elem_count,
+    }
+}
+
+@inline(always)
+pub fn NumU16Iter.next(mut it: NumU16Iter) -> Option<u16> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos += it.step
+    it.remaining -= 1u64
+    let v: u16 = match it.storage_type {
+        .UInt16 => load_u16(it.buf, at, it.endianness),
+        .UInt8 => it.buf[at].to_u16(),
+        _ => 0u16,
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumI8Iter {
+    priv buf: [u8],
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_i8(v: NumericSliceView) -> NumI8Iter from { v } fails { MatError } {
+    if v.storage_type != .Int8 {
+        fail .IncompatibleStorageType { mx_class: .Int8, storage: v.storage_type }
+    }
+    NumI8Iter { buf: v.buf, pos: v.data_offset, remaining: v.elem_count }
+}
+
+@inline(always)
+pub fn NumI8Iter.next(mut it: NumI8Iter) -> Option<i8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let v: i8 = load_i8(it.buf, it.pos)
+    it.pos += 1u64
+    it.remaining -= 1u64
+    .Some(v)
+}
+
+@derive(Copy)
+pub struct NumU8Iter {
+    priv buf: [u8],
+    priv pos: u64,
+    priv remaining: u64,
+}
+
+pub fn NumericSliceView.iter_u8(v: NumericSliceView) -> NumU8Iter from { v } fails { MatError } {
+    if v.storage_type != .UInt8 {
+        fail .IncompatibleStorageType { mx_class: .UInt8, storage: v.storage_type }
+    }
+    NumU8Iter { buf: v.buf, pos: v.data_offset, remaining: v.elem_count }
+}
+
+@inline(always)
+pub fn NumU8Iter.next(mut it: NumU8Iter) -> Option<u8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let v: u8 = it.buf[it.pos]
+    it.pos += 1u64
+    it.remaining -= 1u64
+    .Some(v)
+}

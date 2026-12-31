@@ -1,0 +1,915 @@
+/// Comprehensive unit tests for `miMATRIX` (`mxArray`) decoding and `MatWriter` encoding:
+/// - Real MATLAB & GNU Octave byte-exact test fixtures from upstream `dthul/matfile`
+/// - All 10 dense numeric types (real & complex) in Little-Endian (`"IM"`) and Big-Endian (`"MI"`)
+/// - Automatic MATLAB numeric type-downcasting widening (`miUINT8`/`miINT16`/`miINT32` -> `mxDOUBLE`)
+/// - `mxLOGICAL`, `mxCHAR` (`miUTF8`, `miUTF16`, `miUINT16`, `miUTF32`, `miUINT8`)
+/// - `mxSPARSE` CSC real & complex + empty sparse + CSC corruption guards
+/// - Recursive `mxCELL`, `mxSTRUCT`, `mxOBJECT`, empty `miMATRIX` placeholders, and `MAX_DEPTH = 32` guard
+/// - `miCOMPRESSED` ZLIB round-trip and mixed compressed/uncompressed files
+namespace matlab_mat
+
+// ---------------------------------------------------------------------------
+// Real MATLAB & GNU Octave Byte Vectors (from dthul/matfile/tests/*.mat)
+// ---------------------------------------------------------------------------
+
+const UPSTREAM_CHARACTER: [u8; 190] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x50u8,
+    0x43u8, 0x57u8, 0x49u8, 0x4eu8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8,
+    0x6fu8, 0x6eu8, 0x3au8, 0x20u8, 0x46u8, 0x72u8, 0x69u8, 0x20u8, 0x41u8, 0x70u8, 0x72u8, 0x20u8, 0x20u8, 0x35u8, 0x20u8, 0x31u8,
+    0x30u8, 0x3au8, 0x31u8, 0x39u8, 0x3au8, 0x33u8, 0x30u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x36u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x70u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x00u8, 0x62u8, 0x16u8, 0x06u8, 0x08u8, 0x60u8, 0x85u8, 0xf2u8, 0x19u8, 0x81u8, 0x98u8, 0x17u8,
+    0x4cu8, 0x33u8, 0x33u8, 0x24u8, 0x67u8, 0x14u8, 0x31u8, 0x08u8, 0x40u8, 0xf9u8, 0x1eu8, 0xa9u8, 0x39u8, 0x39u8, 0xf9u8, 0x3au8,
+    0x0au8, 0xe5u8, 0xf9u8, 0x45u8, 0x39u8, 0x29u8, 0x8au8, 0x40u8, 0x3eu8, 0x00u8, 0x70u8, 0x0eu8, 0x06u8, 0x63u8,
+]
+
+const UPSTREAM_DOUBLE_AS_INT16: [u8; 175] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x4du8,
+    0x41u8, 0x43u8, 0x49u8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8, 0x6fu8,
+    0x6eu8, 0x3au8, 0x20u8, 0x54u8, 0x68u8, 0x75u8, 0x20u8, 0x4du8, 0x61u8, 0x72u8, 0x20u8, 0x32u8, 0x38u8, 0x20u8, 0x32u8, 0x31u8,
+    0x3au8, 0x33u8, 0x35u8, 0x3au8, 0x30u8, 0x33u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x27u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0xb0u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xe5u8, 0x33u8, 0x02u8, 0x31u8, 0x33u8, 0x98u8, 0x66u8,
+    0x64u8, 0x08u8, 0x86u8, 0xb2u8, 0x41u8, 0x6au8, 0xfeu8, 0xffu8, 0x87u8, 0xb0u8, 0x01u8, 0x2du8, 0x6bu8, 0x02u8, 0xcbu8,
+]
+
+const UPSTREAM_DOUBLE_AS_UINT8: [u8; 173] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x4du8,
+    0x41u8, 0x43u8, 0x49u8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8, 0x6fu8,
+    0x6eu8, 0x3au8, 0x20u8, 0x54u8, 0x68u8, 0x75u8, 0x20u8, 0x4du8, 0x61u8, 0x72u8, 0x20u8, 0x32u8, 0x38u8, 0x20u8, 0x32u8, 0x30u8,
+    0x3au8, 0x35u8, 0x34u8, 0x3au8, 0x32u8, 0x31u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x30u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xe5u8, 0x33u8, 0x41u8, 0x31u8, 0x23u8, 0x10u8, 0xbau8,
+    0x80u8, 0xd9u8, 0x2cu8, 0x0cu8, 0x8cu8, 0xccu8, 0x4cu8, 0x2cu8, 0x00u8, 0x15u8, 0xdbu8, 0x00u8, 0xbau8,
+]
+
+const UPSTREAM_LONG_NAME: [u8; 195] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x4du8,
+    0x41u8, 0x43u8, 0x49u8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8, 0x6fu8,
+    0x6eu8, 0x3au8, 0x20u8, 0x54u8, 0x68u8, 0x75u8, 0x20u8, 0x41u8, 0x70u8, 0x72u8, 0x20u8, 0x20u8, 0x34u8, 0x20u8, 0x32u8, 0x32u8,
+    0x3au8, 0x30u8, 0x30u8, 0x3au8, 0x34u8, 0x34u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x3bu8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0xf0u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xe5u8, 0x33u8, 0x41u8, 0x31u8, 0x23u8, 0x10u8, 0x8bu8,
+    0x01u8, 0x71u8, 0x62u8, 0x51u8, 0x51u8, 0x62u8, 0x65u8, 0x7cu8, 0x79u8, 0x66u8, 0x49u8, 0x46u8, 0x7cu8, 0x62u8, 0x7cu8, 0x4eu8,
+    0x7eu8, 0x5eu8, 0x7au8, 0x7cu8, 0x5eu8, 0x62u8, 0x6eu8, 0x2au8, 0x48u8, 0x0du8, 0x0bu8, 0x48u8, 0x0du8, 0x23u8, 0x00u8, 0xe9u8,
+    0x64u8, 0x09u8, 0xa4u8,
+]
+
+const UPSTREAM_MULTIDIMENSIONAL: [u8; 194] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x4du8,
+    0x41u8, 0x43u8, 0x49u8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8, 0x6fu8,
+    0x6eu8, 0x3au8, 0x20u8, 0x54u8, 0x68u8, 0x75u8, 0x20u8, 0x41u8, 0x70u8, 0x72u8, 0x20u8, 0x20u8, 0x34u8, 0x20u8, 0x32u8, 0x31u8,
+    0x3au8, 0x33u8, 0x36u8, 0x3au8, 0x31u8, 0x32u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x3au8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x08u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xc4u8, 0x3cu8, 0x40u8, 0xccu8, 0x0cu8, 0xc5u8, 0x4cu8,
+    0x50u8, 0x71u8, 0x46u8, 0x20u8, 0x74u8, 0x84u8, 0xf2u8, 0x85u8, 0x40u8, 0x7cu8, 0x16u8, 0x76u8, 0x26u8, 0x56u8, 0x0eu8, 0x66u8,
+    0x36u8, 0x4eu8, 0x2eu8, 0x5eu8, 0x01u8, 0x6eu8, 0x3eu8, 0x41u8, 0x1eu8, 0x7eu8, 0x21u8, 0x88u8, 0x3au8, 0x00u8, 0x3fu8, 0x5cu8,
+    0x01u8, 0x8eu8,
+]
+
+const UPSTREAM_SPARSE1: [u8; 225] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x77u8, 0x72u8, 0x69u8, 0x74u8, 0x74u8, 0x65u8, 0x6eu8, 0x20u8, 0x62u8, 0x79u8, 0x20u8,
+    0x4fu8, 0x63u8, 0x74u8, 0x61u8, 0x76u8, 0x65u8, 0x20u8, 0x35u8, 0x2eu8, 0x31u8, 0x2eu8, 0x30u8, 0x2cu8, 0x20u8, 0x32u8, 0x30u8,
+    0x31u8, 0x39u8, 0x2du8, 0x30u8, 0x34u8, 0x2du8, 0x32u8, 0x37u8, 0x20u8, 0x30u8, 0x30u8, 0x3au8, 0x32u8, 0x37u8, 0x3au8, 0x34u8,
+    0x35u8, 0x20u8, 0x55u8, 0x54u8, 0x43u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x59u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x38u8, 0x00u8,
+    0xc4u8, 0x6cu8, 0x40u8, 0xccu8, 0x01u8, 0xc4u8, 0xacu8, 0x40u8, 0xccu8, 0x0eu8, 0xa5u8, 0x39u8, 0x90u8, 0x30u8, 0x23u8, 0x03u8,
+    0x13u8, 0x43u8, 0xb0u8, 0x21u8, 0x44u8, 0x5cu8, 0x06u8, 0x49u8, 0x1du8, 0x13u8, 0x03u8, 0x04u8, 0x30u8, 0x02u8, 0x31u8, 0x33u8,
+    0xd4u8, 0x1cu8, 0x06u8, 0xa8u8, 0xbcu8, 0x0au8, 0x92u8, 0x1cu8, 0x13u8, 0x14u8, 0x83u8, 0xd4u8, 0xb0u8, 0x40u8, 0xe5u8, 0xd9u8,
+    0xa0u8, 0x66u8, 0x80u8, 0x00u8, 0x27u8, 0x10u8, 0x5bu8, 0x30u8, 0xc0u8, 0x81u8, 0x03u8, 0x84u8, 0x92u8, 0x81u8, 0xd2u8, 0x02u8,
+    0x50u8, 0x5au8, 0x09u8, 0x4au8, 0x8bu8, 0x40u8, 0x69u8, 0x05u8, 0x28u8, 0x2du8, 0xe1u8, 0x00u8, 0x00u8, 0x99u8, 0x9eu8, 0x04u8,
+    0xa8u8,
+]
+
+const UPSTREAM_SPARSE2: [u8; 243] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x77u8, 0x72u8, 0x69u8, 0x74u8, 0x74u8, 0x65u8, 0x6eu8, 0x20u8, 0x62u8, 0x79u8, 0x20u8,
+    0x4fu8, 0x63u8, 0x74u8, 0x61u8, 0x76u8, 0x65u8, 0x20u8, 0x35u8, 0x2eu8, 0x31u8, 0x2eu8, 0x30u8, 0x2cu8, 0x20u8, 0x32u8, 0x30u8,
+    0x31u8, 0x39u8, 0x2du8, 0x30u8, 0x34u8, 0x2du8, 0x32u8, 0x38u8, 0x20u8, 0x30u8, 0x31u8, 0x3au8, 0x30u8, 0x38u8, 0x3au8, 0x35u8,
+    0x33u8, 0x20u8, 0x55u8, 0x54u8, 0x43u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x6bu8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0x5du8, 0x8cu8, 0xcdu8, 0x0du8, 0x80u8, 0x20u8,
+    0x14u8, 0x83u8, 0x0bu8, 0xfeu8, 0x80u8, 0x17u8, 0xc3u8, 0xc1u8, 0x83u8, 0x07u8, 0x0fu8, 0xc4u8, 0x38u8, 0x81u8, 0x0bu8, 0xe8u8,
+    0x0eu8, 0xeeu8, 0xbfu8, 0x83u8, 0x23u8, 0xf8u8, 0x90u8, 0x82u8, 0x48u8, 0x93u8, 0xe6u8, 0xebu8, 0xfbu8, 0x49u8, 0x47u8, 0x00u8,
+    0x4eu8, 0x01u8, 0xbdu8, 0xd0u8, 0x8au8, 0x3bu8, 0x4bu8, 0x72u8, 0x4eu8, 0x56u8, 0xd0u8, 0xb8u8, 0xf6u8, 0xb8u8, 0xf7u8, 0xbcu8,
+    0x1bu8, 0xb1u8, 0x46u8, 0x94u8, 0xe2u8, 0xaeu8, 0x41u8, 0xecu8, 0x0au8, 0x79u8, 0x2bu8, 0x6eu8, 0x9au8, 0x0eu8, 0xf7u8, 0x96u8,
+    0x3fu8, 0x86u8, 0xddu8, 0x41u8, 0x83u8, 0xf8u8, 0x44u8, 0x16u8, 0xe3u8, 0x42u8, 0x3au8, 0x72u8, 0x25u8, 0x27u8, 0x72u8, 0x26u8,
+    0x7du8, 0x9eu8, 0xffu8, 0x3du8, 0xeeu8, 0x8bu8, 0xafu8, 0x6cu8, 0xd5u8, 0x9bu8, 0x74u8, 0x1fu8, 0xa8u8, 0xf4u8, 0x00u8, 0xd4u8,
+    0x32u8, 0x06u8, 0xdbu8,
+]
+
+const UPSTREAM_TWO_ARRAYS: [u8; 230] = [
+    0x4du8, 0x41u8, 0x54u8, 0x4cu8, 0x41u8, 0x42u8, 0x20u8, 0x35u8, 0x2eu8, 0x30u8, 0x20u8, 0x4du8, 0x41u8, 0x54u8, 0x2du8, 0x66u8,
+    0x69u8, 0x6cu8, 0x65u8, 0x2cu8, 0x20u8, 0x50u8, 0x6cu8, 0x61u8, 0x74u8, 0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x3au8, 0x20u8, 0x50u8,
+    0x43u8, 0x57u8, 0x49u8, 0x4eu8, 0x36u8, 0x34u8, 0x2cu8, 0x20u8, 0x43u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x64u8, 0x20u8,
+    0x6fu8, 0x6eu8, 0x3au8, 0x20u8, 0x54u8, 0x68u8, 0x75u8, 0x20u8, 0x41u8, 0x70u8, 0x72u8, 0x20u8, 0x20u8, 0x34u8, 0x20u8, 0x31u8,
+    0x37u8, 0x3au8, 0x30u8, 0x34u8, 0x3au8, 0x31u8, 0x34u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x39u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x49u8, 0x4du8,
+    0x0fu8, 0x00u8, 0x00u8, 0x00u8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x30u8, 0x00u8,
+    0x62u8, 0x36u8, 0x20u8, 0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xe5u8, 0x33u8, 0x41u8, 0x31u8, 0x23u8, 0x10u8, 0x3au8,
+    0x82u8, 0xd9u8, 0x2cu8, 0x0cu8, 0x8cu8, 0xccu8, 0x4cu8, 0x2cu8, 0x00u8, 0x15u8, 0xb7u8, 0x00u8, 0xb7u8, 0x0fu8, 0x00u8, 0x00u8,
+    0x00u8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x9cu8, 0xe3u8, 0x63u8, 0x60u8, 0x60u8, 0x70u8, 0x00u8, 0x62u8, 0x36u8, 0x20u8,
+    0xe6u8, 0x80u8, 0xd2u8, 0x20u8, 0xc0u8, 0x0au8, 0xe5u8, 0x33u8, 0x01u8, 0x31u8, 0x33u8, 0x10u8, 0x33u8, 0x02u8, 0xa1u8, 0x13u8,
+    0x94u8, 0xcdu8, 0x03u8, 0xc4u8, 0xbfu8, 0xffu8, 0x73u8, 0x00u8, 0xd5u8, 0x72u8, 0x32u8, 0xb0u8, 0x33u8, 0x70u8, 0x81u8, 0xd5u8,
+    0x03u8, 0x00u8, 0x45u8, 0xc9u8, 0x02u8, 0xeau8,
+]
+
+// ---------------------------------------------------------------------------
+// 1. Upstream Real MATLAB & Octave Parity Tests (8 Real Files)
+// ---------------------------------------------------------------------------
+
+test "upstream_matlab_character_mat" {
+    let mf: MatFile = MatFile.parse(UPSTREAM_CHARACTER)?
+    assert mf.header.endianness == .Little
+    assert mf.arrays.len() == 1u64
+    assert mf.arrays[0u64].name == "chr"
+    assert mf.arrays[0u64].dims == [1i32, 13i32]
+    match mf.arrays[0u64].data {
+        .Char { text, code_units } => {
+            assert text == "Hello, world!"
+            assert code_units.len() == 13u64
+            assert code_units[0u64] == 72u16
+        }
+        _ => assert false,
+    }
+}
+
+test "upstream_matlab_double_downcast_int16_and_uint8" {
+    let mf16: MatFile = MatFile.parse(UPSTREAM_DOUBLE_AS_INT16)?
+    assert mf16.arrays.len() == 1u64
+    assert mf16.arrays[0u64].name == "S"
+    assert mf16.arrays[0u64].dims == [1i32, 3i32]
+    match mf16.arrays[0u64].data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert imag.is_none()
+            assert real == [-1.0f64, 0.0f64, 3.0f64]
+        }
+        _ => assert false,
+    }
+
+    let mf8: MatFile = MatFile.parse(UPSTREAM_DOUBLE_AS_UINT8)?
+    assert mf8.arrays.len() == 1u64
+    assert mf8.arrays[0u64].name == "D"
+    assert mf8.arrays[0u64].dims == [2i32, 2i32]
+    match mf8.arrays[0u64].data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert imag.is_none()
+            assert real == [1.0f64, 3.0f64, 2.0f64, 4.0f64]
+        }
+        _ => assert false,
+    }
+}
+
+test "upstream_matlab_long_name_and_multidimensional_3d" {
+    let mfl: MatFile = MatFile.parse(UPSTREAM_LONG_NAME)?
+    assert mfl.arrays.len() == 1u64
+    assert mfl.arrays[0u64].name == "array_with_a_long_name"
+    assert mfl.arrays[0u64].dims == [2i32, 2i32]
+    match mfl.arrays[0u64].data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert imag.is_none()
+            assert real == [1.0f64, 0.0f64, 0.0f64, 1.0f64]
+        }
+        _ => assert false,
+    }
+
+    let mf3: MatFile = MatFile.parse(UPSTREAM_MULTIDIMENSIONAL)?
+    assert mf3.arrays.len() == 1u64
+    assert mf3.arrays[0u64].name == "A"
+    assert mf3.arrays[0u64].dims == [3i32, 3i32, 2i32]
+    match mf3.arrays[0u64].data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert imag.is_none()
+            assert real == [
+                1.0f64, 4.0f64, 7.0f64, 2.0f64, 5.0f64, 8.0f64, 3.0f64, 6.0f64, 9.0f64,
+                10.0f64, 13.0f64, 16.0f64, 11.0f64, 14.0f64, 17.0f64, 12.0f64, 15.0f64, 18.0f64,
+            ]
+        }
+        _ => assert false,
+    }
+}
+
+test "upstream_octave_sparse_real_and_complex" {
+    let s1: MatFile = MatFile.parse(UPSTREAM_SPARSE1)?
+    assert s1.arrays.len() == 1u64
+    assert s1.arrays[0u64].name == "S1"
+    assert s1.arrays[0u64].dims == [8i32, 8i32]
+    match s1.arrays[0u64].data {
+        .Sparse { data } => {
+            assert data.nzmax == 7u32
+            assert data.ir == [5i32, 7i32, 2i32, 0i32, 1i32, 3i32, 6i32]
+            assert data.jc == [0i32, 1i32, 2i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32]
+            assert data.real == [2.0f64, 7.0f64, 4.0f64, 9.0f64, 5.0f64, 8.0f64, 6.0f64]
+            assert data.imag.is_none()
+        }
+        _ => assert false,
+    }
+
+    let s2: MatFile = MatFile.parse(UPSTREAM_SPARSE2)?
+    assert s2.arrays.len() == 1u64
+    assert s2.arrays[0u64].name == "S2"
+    assert s2.arrays[0u64].dims == [8i32, 8i32]
+    match s2.arrays[0u64].data {
+        .Sparse { data } => {
+            assert data.nzmax == 8u32
+            assert data.ir == [5i32, 7i32, 2i32, 0i32, 1i32, 5i32, 3i32, 6i32]
+            assert data.jc == [0i32, 1i32, 2i32, 2i32, 3i32, 4i32, 6i32, 7i32, 8i32]
+            assert data.real == [2.0f64, 7.0f64, 4.0f64, 9.0f64, 5.0f64, 6.0f64, 8.0f64, 6.0f64]
+            let .Some(im) = data.imag else { assert false; return }
+            assert im == [4.0f64, 0.0f64, 3.0f64, 7.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64]
+        }
+        _ => assert false,
+    }
+}
+
+test "upstream_matlab_two_consecutive_compressed_arrays" {
+    let mf: MatFile = MatFile.parse(UPSTREAM_TWO_ARRAYS)?
+    assert mf.arrays.len() == 2u64
+    let .Some(a) = mf.find_by_name("A") else { assert false; return }
+    assert a.dims == [2i32, 2i32]
+    let .Some(b) = mf.find_by_name("B") else { assert false; return }
+    assert b.dims == [2i32, 3i32]
+    match b.data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert imag.is_none()
+            assert real == [-5.0f64, 8.0f64, 6.0f64, 9.0f64, 7.0f64, 10.0f64]
+        }
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. All 10 Dense Numeric Types (Real & Complex, LE & BE, Compressed & Uncompressed)
+// ---------------------------------------------------------------------------
+
+priv fn roundtrip_all_numeric_types(endian: Endianness, compress: bool) fails { MatError } {
+    let w: MatWriter = MatWriter.with_endianness(endian)
+    w.set_compress(compress)
+    w.write_f64("d", [2i32, 2i32], [1.5f64, -2.25f64, 3.75f64, 0.0f64])?
+    w.write_f64_complex("dc", [1i32, 2i32], [10.0f64, -20.5f64], [0.5f64, -1.5f64])?
+    w.write_f32("s", [2i32, 2i32], [1.25f32, -3.5f32, 4.0f32, 0.125f32])?
+    w.write_f32_complex("sc", [1i32, 2i32], [2.0f32, -4.0f32], [5.0f32, -6.0f32])?
+    w.write_i8("i8", [1i32, 4i32], [-128i8, -1i8, 0i8, 127i8])?
+    w.write_u8("u8", [1i32, 4i32], [0u8, 1u8, 128u8, 255u8])?
+    w.write_i16("i16", [1i32, 3i32], [-32768i16, 0i16, 32767i16])?
+    w.write_u16("u16", [1i32, 3i32], [0u16, 1234u16, 65535u16])?
+    w.write_i32("i32", [1i32, 3i32], [-2147483648i32, -42i32, 2147483647i32])?
+    w.write_u32("u32", [1i32, 3i32], [0u32, 100000u32, 4294967295u32])?
+    w.write_i64("i64", [1i32, 2i32], [-9000000000000i64, 9000000000000i64])?
+    w.write_u64("u64", [1i32, 2i32], [0u64, 0xFEDC_BA98_7654_3210u64])?
+
+    // Complex integer via MatArray
+    let ci16_arr: MatArray = MatArray {
+        name: "ci16_complex",
+        dims: [1i32, 2i32],
+        flags: ArrayFlags { mx_class: .Int16, complex: true, global: true, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Numeric { data: .Int16 { real: [-100i16, 200i16], imag: .Some([300i16, -400i16]) } },
+    }
+    w.write_array(ci16_arr)?
+
+    let raw: Vec<u8> = w.finish()
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.header.endianness == endian
+    assert mf.arrays.len() == 13u64
+
+    let .Some(ad) = mf.find_by_name("d") else { assert false; return }
+    match ad.data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert real == [1.5f64, -2.25f64, 3.75f64, 0.0f64]
+            assert imag.is_none()
+        }
+        _ => assert false,
+    }
+    let .Some(adc) = mf.find_by_name("dc") else { assert false; return }
+    match adc.data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert real == [10.0f64, -20.5f64]
+            assert imag == .Some([0.5f64, -1.5f64])
+        }
+        _ => assert false,
+    }
+    let .Some(asc) = mf.find_by_name("sc") else { assert false; return }
+    match asc.data {
+        .Numeric { data: .Single { real, imag } } => {
+            assert real == [2.0f32, -4.0f32]
+            assert imag == .Some([5.0f32, -6.0f32])
+        }
+        _ => assert false,
+    }
+    let .Some(ai8) = mf.find_by_name("i8") else { assert false; return }
+    match ai8.data {
+        .Numeric { data: .Int8 { real, .. } } => assert real == [-128i8, -1i8, 0i8, 127i8],
+        _ => assert false,
+    }
+    let .Some(au8) = mf.find_by_name("u8") else { assert false; return }
+    match au8.data {
+        .Numeric { data: .UInt8 { real, .. } } => assert real == [0u8, 1u8, 128u8, 255u8],
+        _ => assert false,
+    }
+    let .Some(ai16) = mf.find_by_name("i16") else { assert false; return }
+    match ai16.data {
+        .Numeric { data: .Int16 { real, .. } } => assert real == [-32768i16, 0i16, 32767i16],
+        _ => assert false,
+    }
+    let .Some(au16) = mf.find_by_name("u16") else { assert false; return }
+    match au16.data {
+        .Numeric { data: .UInt16 { real, .. } } => assert real == [0u16, 1234u16, 65535u16],
+        _ => assert false,
+    }
+    let .Some(ai32) = mf.find_by_name("i32") else { assert false; return }
+    match ai32.data {
+        .Numeric { data: .Int32 { real, .. } } => assert real == [-2147483648i32, -42i32, 2147483647i32],
+        _ => assert false,
+    }
+    let .Some(au32) = mf.find_by_name("u32") else { assert false; return }
+    match au32.data {
+        .Numeric { data: .UInt32 { real, .. } } => assert real == [0u32, 100000u32, 4294967295u32],
+        _ => assert false,
+    }
+    let .Some(ai64) = mf.find_by_name("i64") else { assert false; return }
+    match ai64.data {
+        .Numeric { data: .Int64 { real, .. } } => assert real == [-9000000000000i64, 9000000000000i64],
+        _ => assert false,
+    }
+    let .Some(au64) = mf.find_by_name("u64") else { assert false; return }
+    match au64.data {
+        .Numeric { data: .UInt64 { real, .. } } => assert real == [0u64, 0xFEDC_BA98_7654_3210u64],
+        _ => assert false,
+    }
+    let .Some(aci) = mf.find_by_name("ci16_complex") else { assert false; return }
+    assert aci.flags.global
+    assert aci.flags.complex
+    match aci.data {
+        .Numeric { data: .Int16 { real, imag } } => {
+            assert real == [-100i16, 200i16]
+            assert imag == .Some([300i16, -400i16])
+        }
+        _ => assert false,
+    }
+}
+
+test "all_numeric_types_little_endian_uncompressed_and_compressed" {
+    roundtrip_all_numeric_types(.Little, false)?
+    roundtrip_all_numeric_types(.Little, true)?
+}
+
+test "all_numeric_types_big_endian_uncompressed_and_compressed" {
+    roundtrip_all_numeric_types(.Big, false)?
+    roundtrip_all_numeric_types(.Big, true)?
+}
+
+test "matlab_type_downcasting_widening_le_and_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let w: MatWriter = MatWriter.with_endianness(endians[ei])
+        w.write_f64_as_u8("du8", [2i32, 2i32], [1u8, 255u8, 0u8, 42u8])?
+        w.write_f64_as_i16("di16", [1i32, 3i32], [-1000i16, 0i16, 2000i16])?
+        w.write_f64_as_i32("di32", [1i32, 2i32], [-100000i32, 500000i32])?
+        let raw: Vec<u8> = w.finish()
+
+        // Verify via owned parser
+        let mf: MatFile = MatFile.parse(raw.view_of())?
+        assert mf.arrays.len() == 3u64
+        match mf.arrays[0u64].data {
+            .Numeric { data: .Double { real, .. } } => assert real == [1.0f64, 255.0f64, 0.0f64, 42.0f64],
+            _ => assert false,
+        }
+        match mf.arrays[1u64].data {
+            .Numeric { data: .Double { real, .. } } => assert real == [-1000.0f64, 0.0f64, 2000.0f64],
+            _ => assert false,
+        }
+        match mf.arrays[2u64].data {
+            .Numeric { data: .Double { real, .. } } => assert real == [-100000.0f64, 500000.0f64],
+            _ => assert false,
+        }
+
+        // Verify via zero-alloc MatrixView
+        let fv: MatFileView = MatFileView.parse(raw.view_of())?
+        let .Some(m16) = fv.find_matrix("di16")? else { assert false; return }
+        let dst: [f64; 3] = [0.0f64; 3]
+        assert m16.decode_f64_into(mut dst)? == 3u64
+        assert dst[0u64] == -1000.0f64
+        assert dst[1u64] == 0.0f64
+        assert dst[2u64] == 2000.0f64
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Logical, Char (UTF-8, UTF-16, UINT16), Sparse CSC
+// ---------------------------------------------------------------------------
+
+test "logical_and_char_utf8_utf16_uint16_le_and_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let w: MatWriter = MatWriter.with_endianness(endians[ei])
+        w.write_logical("mask", [2i32, 3i32], [true, false, true, true, false, false])?
+        w.write_char("greeting", "Olá Blood!")?
+        // UTF-16 with surrogate pair U+1F680 (0xD83D, 0xDE80)
+        w.write_char_utf16("u16_txt", [1i32, 4i32], [0x0041u16, 0x00E9u16, 0xD83Du16, 0xDE80u16], true)?
+        w.write_char_utf16("raw16", [1i32, 3i32], [0x004Du16, 0x0041u16, 0x0054u16], false)?
+        let raw: Vec<u8> = w.finish()
+
+        let mf: MatFile = MatFile.parse(raw.view_of())?
+        assert mf.arrays.len() == 4u64
+        let .Some(am) = mf.find_by_name("mask") else { assert false; return }
+        assert am.flags.logical
+        match am.data {
+            .Logical { data } => assert data == [true, false, true, true, false, false],
+            _ => assert false,
+        }
+        let .Some(ag) = mf.find_by_name("greeting") else { assert false; return }
+        match ag.data {
+            .Char { text, .. } => assert text == "Olá Blood!",
+            _ => assert false,
+        }
+        let .Some(au16) = mf.find_by_name("u16_txt") else { assert false; return }
+        match au16.data {
+            .Char { text, code_units } => {
+                assert text == "Aé🚀"
+                assert code_units == [0x0041u16, 0x00E9u16, 0xD83Du16, 0xDE80u16]
+            }
+            _ => assert false,
+        }
+        let .Some(ar16) = mf.find_by_name("raw16") else { assert false; return }
+        match ar16.data {
+            .Char { text, .. } => assert text == "MAT",
+            _ => assert false,
+        }
+        ei += 1u64
+    }
+}
+
+test "sparse_csc_real_complex_empty_and_validation" {
+    let w: MatWriter = MatWriter.big_endian()
+    w.set_compress(true)
+    w.write_sparse_f64(
+        "sp_real",
+        4i32,
+        3i32,
+        [0i32, 3i32, 1i32],
+        [0i32, 2i32, 2i32, 3i32],
+        [10.5f64, -2.0f64, 7.25f64],
+    )?
+    w.write_sparse_f64_complex(
+        "sp_cplx",
+        3i32,
+        2i32,
+        [2i32, 0i32],
+        [0i32, 1i32, 2i32],
+        [1.0f64, 2.0f64],
+        [-3.0f64, 4.0f64],
+    )?
+    w.write_sparse_f64("sp_empty", 5i32, 3i32, [], [0i32, 0i32, 0i32, 0i32], [])?
+    let raw: Vec<u8> = w.finish()
+
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.arrays.len() == 3u64
+    let .Some(sr) = mf.find_by_name("sp_real") else { assert false; return }
+    match sr.data {
+        .Sparse { data } => {
+            assert data.ir == [0i32, 3i32, 1i32]
+            assert data.jc == [0i32, 2i32, 2i32, 3i32]
+            assert data.real == [10.5f64, -2.0f64, 7.25f64]
+            assert data.imag.is_none()
+        }
+        _ => assert false,
+    }
+    let .Some(sc) = mf.find_by_name("sp_cplx") else { assert false; return }
+    match sc.data {
+        .Sparse { data } => {
+            assert data.real == [1.0f64, 2.0f64]
+            assert data.imag == .Some([-3.0f64, 4.0f64])
+        }
+        _ => assert false,
+    }
+    let .Some(se) = mf.find_by_name("sp_empty") else { assert false; return }
+    match se.data {
+        .Sparse { data } => {
+            assert data.ir.is_empty()
+            assert data.jc == [0i32, 0i32, 0i32, 0i32]
+            assert data.real.is_empty()
+        }
+        _ => assert false,
+    }
+
+    // Corrupt sparse: out-of-range row index ir[0] == 99 for 4x3 matrix
+    let wb: MatWriter = MatWriter.new()
+    wb.write_sparse_f64("bad", 4i32, 2i32, [99i32], [0i32, 1i32, 1i32], [1.0f64])?
+    let bad_raw: Vec<u8> = wb.finish()
+    let rb: Result<MatFile, MatError> = try { MatFile.parse(bad_raw.view_of())? }
+    assert rb is .Err(.InvalidSparseMatrix { .. })
+
+    // Corrupt sparse: non-monotonic jc [0, 2, 1]
+    let wb2: MatWriter = MatWriter.new()
+    wb2.write_sparse_f64("bad2", 4i32, 2i32, [0i32, 1i32], [0i32, 2i32, 1i32], [1.0f64, 2.0f64])?
+    let bad_raw2: Vec<u8> = wb2.finish()
+    let rb2: Result<MatFile, MatError> = try { MatFile.parse(bad_raw2.view_of())? }
+    assert rb2 is .Err(.InvalidSparseMatrix { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Recursive `mxCELL`, `mxSTRUCT`, `mxOBJECT`, and `MAX_DEPTH = 32` Guard
+// ---------------------------------------------------------------------------
+
+priv fn mk_scalar_f64(val: f64) -> MatArray {
+    MatArray {
+        name: "",
+        dims: [1i32, 1i32],
+        flags: ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Numeric { data: .Double { real: [val], imag: .None } },
+    }
+}
+
+priv fn mk_char_arr(text: str) -> MatArray {
+    MatArray {
+        name: "",
+        dims: [1i32, text.len().to_i32()],
+        flags: ArrayFlags { mx_class: .Char, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Char { text: text.clone(), code_units: [] },
+    }
+}
+
+priv fn mk_empty_arr() -> MatArray {
+    MatArray {
+        name: "",
+        dims: [],
+        flags: ArrayFlags { mx_class: .Double, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: true,
+        data: .Empty,
+    }
+}
+
+test "cell_array_nested_with_empty_placeholder_le_and_be" {
+    let inner_cell: MatArray = MatArray {
+        name: "",
+        dims: [1i32, 2i32],
+        flags: ArrayFlags { mx_class: .Cell, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Cell { elements: [mk_scalar_f64(42.0f64), mk_empty_arr()] },
+    }
+    let outer_cell: MatArray = MatArray {
+        name: "my_cell",
+        dims: [1i32, 3i32],
+        flags: ArrayFlags { mx_class: .Cell, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Cell { elements: [mk_scalar_f64(3.14f64), mk_char_arr("nested"), inner_cell] },
+    }
+
+    let w: MatWriter = MatWriter.big_endian()
+    w.set_compress(true)
+    w.write_array(outer_cell)?
+    let raw: Vec<u8> = w.finish()
+
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.arrays.len() == 1u64
+    assert mf.arrays[0u64].name == "my_cell"
+    assert mf.arrays[0u64].dims == [1i32, 3i32]
+    match mf.arrays[0u64].data {
+        .Cell { elements } => {
+            assert elements.len() == 3u64
+            match elements[0u64].data {
+                .Numeric { data: .Double { real, .. } } => assert real == [3.14f64],
+                _ => assert false,
+            }
+            match elements[1u64].data {
+                .Char { text, .. } => assert text == "nested",
+                _ => assert false,
+            }
+            match elements[2u64].data {
+                .Cell { elements: inner } => {
+                    assert inner.len() == 2u64
+                    match inner[0u64].data {
+                        .Numeric { data: .Double { real, .. } } => assert real == [42.0f64],
+                        _ => assert false,
+                    }
+                    assert inner[1u64].is_empty
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "struct_array_and_object_nested_roundtrip" {
+    let inner_struct: MatArray = MatArray {
+        name: "",
+        dims: [1i32, 1i32],
+        flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData {
+                class_name: .None,
+                field_names: ["gain", "label"],
+                fields: [mk_scalar_f64(2.5f64), mk_char_arr("kalman")],
+            },
+        },
+    }
+
+    // 1x2 struct array: 2 elements x 2 fields ("id", "cfg") = 4 field values
+    let st: MatArray = MatArray {
+        name: "sensors",
+        dims: [1i32, 2i32],
+        flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData {
+                class_name: .None,
+                field_names: ["id", "cfg"],
+                fields: [
+                    mk_scalar_f64(101.0f64),
+                    inner_struct,
+                    mk_scalar_f64(102.0f64),
+                    mk_empty_arr(),
+                ],
+            },
+        },
+    }
+
+    let obj: MatArray = MatArray {
+        name: "custom_obj",
+        dims: [1i32, 1i32],
+        flags: ArrayFlags { mx_class: .Object, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData {
+                class_name: .Some("MyModel"),
+                field_names: ["alpha"],
+                fields: [mk_scalar_f64(0.01f64)],
+            },
+        },
+    }
+
+    let w: MatWriter = MatWriter.new()
+    w.write_array(st)?
+    w.write_array(obj)?
+    let raw: Vec<u8> = w.finish()
+
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.arrays.len() == 2u64
+    let .Some(as_arr) = mf.find_by_name("sensors") else { assert false; return }
+    assert as_arr.dims == [1i32, 2i32]
+    match as_arr.data {
+        .Struct { data } => {
+            assert data.class_name.is_none()
+            assert data.field_names == ["id", "cfg"]
+            let .Some(f0_id) = data.get_field(0u64, "id") else { assert false; return }
+            match f0_id.data {
+                .Numeric { data: .Double { real, .. } } => assert real == [101.0f64],
+                _ => assert false,
+            }
+            let .Some(f0_cfg) = data.get_field(0u64, "cfg") else { assert false; return }
+            match f0_cfg.data {
+                .Struct { data: sub } => {
+                    let .Some(gl) = sub.get_field(0u64, "label") else { assert false; return }
+                    match gl.data {
+                        .Char { text, .. } => assert text == "kalman",
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+            let .Some(f1_cfg) = data.get_field(1u64, "cfg") else { assert false; return }
+            assert f1_cfg.is_empty
+        }
+        _ => assert false,
+    }
+
+    let .Some(ao) = mf.find_by_name("custom_obj") else { assert false; return }
+    assert ao.flags.mx_class == .Object
+    match ao.data {
+        .Struct { data } => {
+            assert data.class_name == .Some("MyModel")
+            let .Some(fa) = data.get_field(0u64, "alpha") else { assert false; return }
+            match fa.data {
+                .Numeric { data: .Double { real, .. } } => assert real == [0.01f64],
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "recursive_cell_max_depth_guard" {
+    // Build a 6-deep nested cell and verify max_depth = 5 rejects it while default (32) accepts it
+    let cur: MatArray = mk_scalar_f64(7.0f64)
+    let d: u32 = 0u32
+    while d < 6u32 {
+        let nm: str = if d == 5u32 { "deep" } else { "" }
+        let elems: Vec<MatArray> = []
+        elems.push(cur)
+        cur = MatArray {
+            name: nm,
+            dims: [1i32, 1i32],
+            flags: ArrayFlags { mx_class: .Cell, complex: false, global: false, logical: false, nzmax: 0u32 },
+            is_empty: false,
+            data: .Cell { elements: elems },
+        }
+        d += 1u32
+    }
+    let w: MatWriter = MatWriter.new()
+    w.write_array(cur)?
+    let raw: Vec<u8> = w.finish()
+
+    // Default limit (MAX_DEPTH = 32) succeeds
+    let mf_ok: MatFile = MatFile.parse(raw.view_of())?
+    assert mf_ok.arrays.len() == 1u64
+
+    // Tight limit max_depth = 5 fails with DepthLimitExceeded
+    let tight: MatLimits = MatLimits { max_depth: 5u32 }
+    let r_deep: Result<MatFile, MatError> = try { MatFile.parse_with_limits(raw.view_of(), tight)? }
+    assert r_deep is .Err(.DepthLimitExceeded { depth: 6u32, max_depth: 5u32 })
+}
+
+test "empty_matrices_scalars_and_sde_disabled_mode" {
+    let w: MatWriter = MatWriter.new()
+    w.set_use_sde(false)
+    w.write_f64("empty0", [0i32, 0i32], [])?
+    w.write_f64("empty2x0", [2i32, 0i32], [])?
+    w.write_u8("b1", [1i32, 1i32], [99u8])?
+    w.write_i32("s1", [1i32, 1i32], [-777i32])?
+    let raw: Vec<u8> = w.finish()
+
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.arrays.len() == 4u64
+    let .Some(e0) = mf.find_by_name("empty0") else { assert false; return }
+    assert e0.dims == [0i32, 0i32]
+    let .Some(b1) = mf.find_by_name("b1") else { assert false; return }
+    match b1.data {
+        .Numeric { data: .UInt8 { real, .. } } => assert real == [99u8],
+        _ => assert false,
+    }
+    let .Some(s1) = mf.find_by_name("s1") else { assert false; return }
+    match s1.data {
+        .Numeric { data: .Int32 { real, .. } } => assert real == [-777i32],
+        _ => assert false,
+    }
+}
+
+test "writer_rejects_invalid_inputs" {
+    let w: MatWriter = MatWriter.new()
+    // Less than 2 dims
+    let r1: Result<(), MatError> = try { w.write_f64("x", [4i32], [1.0f64, 2.0f64, 3.0f64, 4.0f64])? }
+    assert r1 is .Err(.InvalidWriterInput)
+    // Negative dim
+    let r2: Result<(), MatError> = try { w.write_f64("x", [-2i32, 2i32], [])? }
+    assert r2 is .Err(.InvalidWriterInput)
+    // Mismatched value count
+    let r3: Result<(), MatError> = try { w.write_f64("x", [2i32, 2i32], [1.0f64, 2.0f64])? }
+    assert r3 is .Err(.InvalidWriterInput)
+    // Bad header description (< 4 chars)
+    let r4: Result<(), MatError> = try { w.set_description("abc")? }
+    assert r4 is .Err(.NotLevel5Header)
+}
+
+test "char_utf32_and_uint8_encodings_le_and_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let end: Endianness = endians[ei]
+        // Build a raw miMATRIX with mxCHAR stored as miUTF32 ("Hi🚀")
+        let p32: std.bytes.Bytes = std.bytes.Bytes.new()
+        let fl: ArrayFlags = ArrayFlags { mx_class: .Char, complex: false, global: false, logical: false, nzmax: 0u32 }
+        emit_matrix_header_subelements(mut p32, fl, [1i32, 3i32], "u32", end, true)?
+        let cp_bytes: std.bytes.Bytes = encode_u32_bytes([0x0048u32, 0x0069u32, 0x1F680u32], end)
+        emit_element_bytes(mut p32, .Utf32, cp_bytes.view_of(), end, true)?
+        let mv32: MatrixView = MatrixView.parse_payload(p32.view_of(), end, MatLimits.default())?
+        let (txt32, cu32): (str, Vec<u16>) = mv32.decode_char()?
+        assert txt32 == "Hi🚀"
+        assert cu32 == [0x0048u16, 0x0069u16, 0xD83Du16, 0xDE80u16]
+
+        // Build a raw miMATRIX with mxCHAR stored as miUINT8 ("MAT5")
+        let p8: std.bytes.Bytes = std.bytes.Bytes.new()
+        emit_matrix_header_subelements(mut p8, fl, [1i32, 4i32], "u8c", end, true)?
+        emit_element_bytes(mut p8, .UInt8, "MAT5", end, true)?
+        let mv8: MatrixView = MatrixView.parse_payload(p8.view_of(), end, MatLimits.default())?
+        let (txt8, cu8): (str, Vec<u16>) = mv8.decode_char()?
+        assert txt8 == "MAT5"
+        assert cu8 == [77u16, 65u16, 84u16, 53u16]
+        ei += 1u64
+    }
+}
+
+test "downcasting_single_int32_int64_and_complex_mixed_storage" {
+    let end: Endianness = .Little
+    // 1. Complex mxDOUBLE where pr is miDOUBLE and pi is downcast miUINT8 (SDE!)
+    let pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fl_dc: ArrayFlags = ArrayFlags { mx_class: .Double, complex: true, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut pay, fl_dc, [1i32, 3i32], "mix", end, true)?
+    let rb: std.bytes.Bytes = encode_f64_bytes([1.25f64, -2.5f64, 3.75f64], end)
+    emit_element_bytes(mut pay, .Double, rb.view_of(), end, true)?
+    emit_element_bytes(mut pay, .UInt8, [10u8, 20u8, 30u8], end, true)?
+    let mv_dc: MatrixView = MatrixView.parse_payload(pay.view_of(), end, MatLimits.default())?
+    let arr_dc: MatArray = MatArray.from_view(mv_dc)?
+    match arr_dc.data {
+        .Numeric { data: .Double { real, imag } } => {
+            assert real == [1.25f64, -2.5f64, 3.75f64]
+            assert imag == .Some([10.0f64, 20.0f64, 30.0f64])
+        }
+        _ => assert false,
+    }
+
+    // 2. mxINT32 stored as miINT16 (negative values sign-extended!)
+    let p32: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fl_i32: ArrayFlags = ArrayFlags { mx_class: .Int32, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut p32, fl_i32, [1i32, 3i32], "i32d", end, true)?
+    let i16b: std.bytes.Bytes = encode_i16_bytes([-32000i16, 0i16, 12345i16], end)
+    emit_element_bytes(mut p32, .Int16, i16b.view_of(), end, true)?
+    let mv32: MatrixView = MatrixView.parse_payload(p32.view_of(), end, MatLimits.default())?
+    let arr32: MatArray = MatArray.from_view(mv32)?
+    match arr32.data {
+        .Numeric { data: .Int32 { real, .. } } => assert real == [-32000i32, 0i32, 12345i32],
+        _ => assert false,
+    }
+
+    // 3. mxSINGLE stored as miINT16
+    let ps: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fl_s: ArrayFlags = ArrayFlags { mx_class: .Single, complex: false, global: false, logical: false, nzmax: 0u32 }
+    emit_matrix_header_subelements(mut ps, fl_s, [1i32, 2i32], "sd", end, true)?
+    let sb: std.bytes.Bytes = encode_i16_bytes([-12i16, 34i16], end)
+    emit_element_bytes(mut ps, .Int16, sb.view_of(), end, true)?
+    let mvs: MatrixView = MatrixView.parse_payload(ps.view_of(), end, MatLimits.default())?
+    let arrs: MatArray = MatArray.from_view(mvs)?
+    match arrs.data {
+        .Numeric { data: .Single { real, .. } } => assert real == [-12.0f32, 34.0f32],
+        _ => assert false,
+    }
+}
+
+test "struct_zero_fields_and_zero_elements_edge_cases" {
+    let w: MatWriter = MatWriter.new()
+    let s_zero_fields: MatArray = MatArray {
+        name: "s0f",
+        dims: [1i32, 2i32],
+        flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData { class_name: .None, field_names: [], fields: [] },
+        },
+    }
+    let s_zero_elems: MatArray = MatArray {
+        name: "s0e",
+        dims: [0i32, 0i32],
+        flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData { class_name: .None, field_names: ["alpha", "beta"], fields: [] },
+        },
+    }
+    w.write_array(s_zero_fields)?
+    w.write_array(s_zero_elems)?
+    let raw: Vec<u8> = w.finish()
+
+    let mf: MatFile = MatFile.parse(raw.view_of())?
+    assert mf.arrays.len() == 2u64
+    let .Some(a0) = mf.find_by_name("s0f") else { assert false; return }
+    match a0.data {
+        .Struct { data } => {
+            assert data.field_names.is_empty()
+            assert data.fields.is_empty()
+        }
+        _ => assert false,
+    }
+    let .Some(a1) = mf.find_by_name("s0e") else { assert false; return }
+    match a1.data {
+        .Struct { data } => {
+            assert data.field_names == ["alpha", "beta"]
+            assert data.fields.is_empty()
+        }
+        _ => assert false,
+    }
+}

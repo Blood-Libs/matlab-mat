@@ -1,0 +1,638 @@
+/// Zero-allocation error taxonomy (`MatError`), MATLAB Level 5 wire constants,
+/// `Endianness`, `MatLimits` anti-zip-bomb/DoS guards, all 14 `DataType` (`mi*`) codes,
+/// all 15 `MxClass` (`mx*`) codes, `ArrayFlags`, checked arithmetic, endian-aware numeric
+/// loaders, and UTF-8 / slice helpers shared across `matlab_mat`.
+///
+/// All enums and limit/flag descriptors are `@derive(Copy, Eq, Show)` so zero-alloc
+/// views and `@budget(max_heap_allocs: 0)` callers never allocate on success or error.
+namespace matlab_mat
+
+// ---------------------------------------------------------------------------
+// MathWorks MATLAB Level 5 Binary Format Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed byte size of the MATLAB Level 5 file header (`116 + 8 + 2 + 2 = 128`).
+pub const MAT_HEADER_LEN: u64 = 128u64
+/// Byte length of the descriptive text field in the Level 5 header.
+pub const MAT_DESC_LEN: u64 = 116u64
+/// Byte offset of the 8-byte subsystem data offset field in the Level 5 header.
+pub const MAT_SUBSYS_OFFSET: u64 = 116u64
+/// Byte offset of the 2-byte version field in the Level 5 header.
+pub const MAT_VERSION_OFFSET: u64 = 124u64
+/// Byte offset of the 2-byte endianness indicator in the Level 5 header.
+pub const MAT_ENDIAN_OFFSET: u64 = 126u64
+
+/// Canonical Level 5 version number (`0x0100` in file endianness).
+pub const MAT_VERSION_5: u16 = 0x0100u16
+
+/// Array Flags bitmasks (stored in bits `8..15` of word 0 of the Array Flags subelement).
+pub const MX_FLAG_COMPLEX: u8 = 0x08u8
+pub const MX_FLAG_GLOBAL: u8 = 0x04u8
+pub const MX_FLAG_LOGICAL: u8 = 0x02u8
+
+/// Maximum allowed nesting depth for recursive `mxCELL`, `mxSTRUCT`, and `mxOBJECT` trees.
+pub const MAX_DEPTH: u32 = 32u32
+/// Default maximum uncompressed size permitted for a single `miCOMPRESSED` element (64 MiB).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+/// Default maximum DEFLATE blocks permitted per `miCOMPRESSED` element.
+pub const DEFAULT_MAX_DEFLATE_BLOCKS: u64 = 1_000_000u64
+/// Default maximum logical element count permitted for a single `mxArray`.
+pub const DEFAULT_MAX_ELEMENTS_PER_ARRAY: u64 = 67_108_864u64
+/// Default maximum rank (number of dimensions) permitted for a single `mxArray`.
+pub const DEFAULT_MAX_DIMS: u32 = 64u32
+/// Default maximum number of fields permitted in a single `mxSTRUCT` / `mxOBJECT`.
+pub const DEFAULT_MAX_FIELDS: u32 = 4_096u32
+/// Maximum supported fixed slot size for struct field names (`field_name_length`).
+pub const MAX_FIELD_NAME_LEN: u32 = 1_024u32
+
+// ---------------------------------------------------------------------------
+// Endianness & Limits
+// ---------------------------------------------------------------------------
+
+/// Byte order of a MATLAB Level 5 `.mat` file.
+@derive(Copy, Eq, Show)
+pub enum Endianness {
+    /// Little-Endian (`"IM"` at bytes `126..128`).
+    Little
+    /// Big-Endian (`"MI"` at bytes `126..128`).
+    Big
+}
+
+/// Security and resource limits for parsing untrusted `.mat` inputs (anti-zip-bomb & DoS).
+@derive(Copy, Eq, Show)
+pub struct MatLimits {
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    pub max_deflate_blocks: u64 = DEFAULT_MAX_DEFLATE_BLOCKS,
+    pub max_depth: u32 = MAX_DEPTH,
+    pub max_elements_per_array: u64 = DEFAULT_MAX_ELEMENTS_PER_ARRAY,
+    pub max_dims: u32 = DEFAULT_MAX_DIMS,
+    pub max_fields: u32 = DEFAULT_MAX_FIELDS,
+}
+
+/// Default conservative `MatLimits` (`64 MiB` inflate cap, `MAX_DEPTH = 32`).
+@inline(always)
+pub fn MatLimits.default() -> MatLimits {
+    MatLimits {}
+}
+
+// ---------------------------------------------------------------------------
+// All 14 MathWorks Level 5 `mi*` Data Types
+// ---------------------------------------------------------------------------
+
+/// All 14 official MathWorks MAT-File Level 5 `mi*` Data Element Types.
+@derive(Copy, Eq, Show)
+pub enum DataType {
+    /// `miINT8 = 1` — 8-bit signed integer.
+    Int8
+    /// `miUINT8 = 2` — 8-bit unsigned integer.
+    UInt8
+    /// `miINT16 = 3` — 16-bit signed integer.
+    Int16
+    /// `miUINT16 = 4` — 16-bit unsigned integer.
+    UInt16
+    /// `miINT32 = 5` — 32-bit signed integer.
+    Int32
+    /// `miUINT32 = 6` — 32-bit unsigned integer.
+    UInt32
+    /// `miSINGLE = 7` — IEEE-754 32-bit single-precision float.
+    Single
+    /// `miDOUBLE = 9` — IEEE-754 64-bit double-precision float.
+    Double
+    /// `miINT64 = 12` — 64-bit signed integer.
+    Int64
+    /// `miUINT64 = 13` — 64-bit unsigned integer.
+    UInt64
+    /// `miMATRIX = 14` — MATLAB array (`mxArray`) container.
+    Matrix
+    /// `miCOMPRESSED = 15` — RFC 1950 ZLIB compressed Data Element.
+    Compressed
+    /// `miUTF8 = 16` — UTF-8 encoded character data.
+    Utf8
+    /// `miUTF16 = 17` — UTF-16 encoded character data.
+    Utf16
+    /// `miUTF32 = 18` — UTF-32 encoded character data.
+    Utf32
+}
+
+/// Decode a raw `mi*` data type code (`1..=18`, rejecting reserved `0, 8, 10, 11`).
+@inline(always)
+pub fn DataType.from_raw(raw: u32, offset: u64) -> DataType fails { MatError } {
+    match raw {
+        1u32 => .Int8,
+        2u32 => .UInt8,
+        3u32 => .Int16,
+        4u32 => .UInt16,
+        5u32 => .Int32,
+        6u32 => .UInt32,
+        7u32 => .Single,
+        9u32 => .Double,
+        12u32 => .Int64,
+        13u32 => .UInt64,
+        14u32 => .Matrix,
+        15u32 => .Compressed,
+        16u32 => .Utf8,
+        17u32 => .Utf16,
+        18u32 => .Utf32,
+        _ => fail .InvalidDataType { raw, offset },
+    }
+}
+
+/// Encode `DataType` to its wire `mi*` integer tag.
+@inline(always)
+pub fn DataType.to_raw(dt: DataType) -> u32 {
+    match dt {
+        .Int8 => 1u32,
+        .UInt8 => 2u32,
+        .Int16 => 3u32,
+        .UInt16 => 4u32,
+        .Int32 => 5u32,
+        .UInt32 => 6u32,
+        .Single => 7u32,
+        .Double => 9u32,
+        .Int64 => 12u32,
+        .UInt64 => 13u32,
+        .Matrix => 14u32,
+        .Compressed => 15u32,
+        .Utf8 => 16u32,
+        .Utf16 => 17u32,
+        .Utf32 => 18u32,
+    }
+}
+
+/// Byte width of one primitive unit for scalar/text types, or `0` for `Matrix`/`Compressed`.
+@inline(always)
+pub fn DataType.unit_size(dt: DataType) -> u64 {
+    match dt {
+        .Int8 | .UInt8 | .Utf8 => 1u64,
+        .Int16 | .UInt16 | .Utf16 => 2u64,
+        .Int32 | .UInt32 | .Single | .Utf32 => 4u64,
+        .Int64 | .UInt64 | .Double => 8u64,
+        .Matrix | .Compressed => 0u64,
+    }
+}
+
+/// Whether `dt` is one of the 10 numeric scalar storage types (`miINT8`..`miUINT64`, `miSINGLE`, `miDOUBLE`).
+@inline(always)
+pub fn DataType.is_numeric(dt: DataType) -> bool {
+    match dt {
+        .Int8 | .UInt8 | .Int16 | .UInt16 | .Int32 | .UInt32
+        | .Single | .Double | .Int64 | .UInt64 => true,
+        .Matrix | .Compressed | .Utf8 | .Utf16 | .Utf32 => false,
+    }
+}
+
+/// Whether `dt` is a valid character storage encoding inside an `mxCHAR` matrix.
+@inline(always)
+pub fn DataType.is_char_storage(dt: DataType) -> bool {
+    match dt {
+        .Utf8 | .Utf16 | .Utf32 | .UInt16 | .UInt8 | .Int8 => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All 15 MathWorks Level 5 `mxClass` Array Types & ArrayFlags
+// ---------------------------------------------------------------------------
+
+/// All 15 official MathWorks MAT-File Level 5 `mx*` Array Class codes (`1..=15`).
+@derive(Copy, Eq, Show)
+pub enum MxClass {
+    /// `mxCELL_CLASS = 1`
+    Cell
+    /// `mxSTRUCT_CLASS = 2`
+    Struct
+    /// `mxOBJECT_CLASS = 3`
+    Object
+    /// `mxCHAR_CLASS = 4`
+    Char
+    /// `mxSPARSE_CLASS = 5`
+    Sparse
+    /// `mxDOUBLE_CLASS = 6`
+    Double
+    /// `mxSINGLE_CLASS = 7`
+    Single
+    /// `mxINT8_CLASS = 8`
+    Int8
+    /// `mxUINT8_CLASS = 9` (also used for `mxLOGICAL` when `ArrayFlags.logical == true`)
+    UInt8
+    /// `mxINT16_CLASS = 10`
+    Int16
+    /// `mxUINT16_CLASS = 11`
+    UInt16
+    /// `mxINT32_CLASS = 12`
+    Int32
+    /// `mxUINT32_CLASS = 13`
+    UInt32
+    /// `mxINT64_CLASS = 14`
+    Int64
+    /// `mxUINT64_CLASS = 15`
+    UInt64
+}
+
+/// Decode a raw `mxClass` byte (`1..=15`).
+@inline(always)
+pub fn MxClass.from_raw(raw: u8, offset: u64) -> MxClass fails { MatError } {
+    match raw {
+        1u8 => .Cell,
+        2u8 => .Struct,
+        3u8 => .Object,
+        4u8 => .Char,
+        5u8 => .Sparse,
+        6u8 => .Double,
+        7u8 => .Single,
+        8u8 => .Int8,
+        9u8 => .UInt8,
+        10u8 => .Int16,
+        11u8 => .UInt16,
+        12u8 => .Int32,
+        13u8 => .UInt32,
+        14u8 => .Int64,
+        15u8 => .UInt64,
+        _ => fail .InvalidMxClass { raw, offset },
+    }
+}
+
+/// Encode `MxClass` to its wire `mx*_CLASS` byte (`1..=15`).
+@inline(always)
+pub fn MxClass.to_raw(c: MxClass) -> u8 {
+    match c {
+        .Cell => 1u8,
+        .Struct => 2u8,
+        .Object => 3u8,
+        .Char => 4u8,
+        .Sparse => 5u8,
+        .Double => 6u8,
+        .Single => 7u8,
+        .Int8 => 8u8,
+        .UInt8 => 9u8,
+        .Int16 => 10u8,
+        .UInt16 => 11u8,
+        .Int32 => 12u8,
+        .UInt32 => 13u8,
+        .Int64 => 14u8,
+        .UInt64 => 15u8,
+    }
+}
+
+/// Whether `c` is a dense numeric class (`Double`..`UInt64`).
+@inline(always)
+pub fn MxClass.is_numeric(c: MxClass) -> bool {
+    match c {
+        .Double | .Single | .Int8 | .UInt8 | .Int16 | .UInt16
+        | .Int32 | .UInt32 | .Int64 | .UInt64 => true,
+        .Cell | .Struct | .Object | .Char | .Sparse => false,
+    }
+}
+
+/// Canonical uncompressed `DataType` for a dense numeric `MxClass`, or `.None` for non-numeric classes.
+@inline(always)
+pub fn MxClass.canonical_data_type(c: MxClass) -> Option<DataType> {
+    match c {
+        .Double => .Some(.Double),
+        .Single => .Some(.Single),
+        .Int8 => .Some(.Int8),
+        .UInt8 => .Some(.UInt8),
+        .Int16 => .Some(.Int16),
+        .UInt16 => .Some(.UInt16),
+        .Int32 => .Some(.Int32),
+        .UInt32 => .Some(.UInt32),
+        .Int64 => .Some(.Int64),
+        .UInt64 => .Some(.UInt64),
+        .Cell | .Struct | .Object | .Char | .Sparse => .None,
+    }
+}
+
+/// Check whether MATLAB automatic numeric type compression permits storing an array of
+/// class `mx_class` using wire subelement storage type `storage`.
+pub fn data_type_compatible_for_class(mx_class: MxClass, storage: DataType) -> bool {
+    match mx_class {
+        .Double => match storage {
+            .Double | .Single | .Int8 | .UInt8 | .Int16 | .UInt16 | .Int32 | .UInt32 => true,
+            _ => false,
+        },
+        .Single => match storage {
+            .Single | .Int8 | .UInt8 | .Int16 | .UInt16 | .Int32 | .UInt32 => true,
+            _ => false,
+        },
+        .Int64 => match storage {
+            .Int64 | .Int8 | .UInt8 | .Int16 | .UInt16 | .Int32 | .UInt32 => true,
+            _ => false,
+        },
+        .UInt64 => match storage {
+            .UInt64 | .Int8 | .UInt8 | .Int16 | .UInt16 | .Int32 | .UInt32 => true,
+            _ => false,
+        },
+        .Int32 => match storage {
+            .Int32 | .Int8 | .UInt8 | .Int16 | .UInt16 => true,
+            _ => false,
+        },
+        .UInt32 => match storage {
+            .UInt32 | .UInt8 | .Int16 | .UInt16 => true,
+            _ => false,
+        },
+        .Int16 => match storage {
+            .Int16 | .Int8 | .UInt8 => true,
+            _ => false,
+        },
+        .UInt16 => match storage {
+            .UInt16 | .UInt8 => true,
+            _ => false,
+        },
+        .Int8 => storage == .Int8,
+        .UInt8 => storage == .UInt8,
+        .Sparse => storage.is_numeric(),
+        _ => false,
+    }
+}
+
+/// Decoded 8-byte Array Flags subelement of an `miMATRIX`.
+@derive(Copy, Eq, Show)
+pub struct ArrayFlags {
+    pub mx_class: MxClass,
+    pub complex: bool,
+    pub global: bool,
+    pub logical: bool,
+    pub nzmax: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive zero-allocation error taxonomy for MATLAB Level 5 (`.mat`)
+/// header parsing, data element / SDE decoding, ZLIB decompression, `miMATRIX`
+/// parsing, zero-alloc views, and canonical writing.
+@derive(Copy, Eq, Show)
+pub enum MatError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked `u64` arithmetic overflowed.
+    IntegerOverflow
+    /// Header bytes `0..4` contained a NUL byte (`0x00`), indicating Level 4 or invalid input.
+    NotLevel5Header
+    /// Header bytes `126..128` were neither `"IM"` (Little-Endian) nor `"MI"` (Big-Endian).
+    InvalidEndianIndicator { pub b0: u8, pub b1: u8 }
+    /// Header version field was not `0x0100`.
+    UnsupportedVersion { pub version: u16 }
+    /// Data element tag had an unknown/reserved `mi*` data type code.
+    InvalidDataType { pub raw: u32, pub offset: u64 }
+    /// Small Data Element (SDE) declared `byte_size > 4` or `0`, or used `miMATRIX`/`miCOMPRESSED`.
+    InvalidSdeTag { pub data_type: u32, pub byte_size: u32, pub offset: u64 }
+    /// Expected a specific `mi*` data type tag at `offset`.
+    UnexpectedDataType { pub expected: DataType, pub actual: DataType, pub offset: u64 }
+    /// Array Flags subelement had invalid tag, length != 8, or unknown `mxClass`.
+    InvalidArrayFlags { pub offset: u64 }
+    /// Array Flags `mxClass` byte was outside `1..=15`.
+    InvalidMxClass { pub raw: u8, pub offset: u64 }
+    /// Dimensions array had `< 2` dims, byte length not divisible by 4, negative dim, or exceeded `max_dims`.
+    InvalidDimensions { pub offset: u64 }
+    /// Computed array element count exceeded `MatLimits.max_elements_per_array`.
+    ElementCountLimitExceeded { pub count: u64, pub max: u64 }
+    /// Array name or field name subelement was malformed or invalid UTF-8.
+    InvalidName { pub offset: u64 }
+    /// Numeric subelement storage type is incompatible with the declared `MxClass`.
+    IncompatibleStorageType { pub mx_class: MxClass, pub storage: DataType }
+    /// Numeric subelement byte length was not divisible by element width or did not match array shape.
+    ElementCountMismatch { pub expected: u64, pub actual: u64 }
+    /// Character matrix subelement had invalid encoding or malformed UTF-8/UTF-16/UTF-32 data.
+    InvalidCharData { pub offset: u64 }
+    /// Sparse CSC matrix had invalid rank (!= 2), `jc` length (!= ncols + 1), non-monotonic `jc`, or out-of-range `ir`.
+    InvalidSparseMatrix { pub offset: u64 }
+    /// Struct or Object matrix had invalid `field_name_length`, unaligned `field_names`, or too many fields.
+    InvalidStructMetadata { pub offset: u64 }
+    /// Nesting depth of recursive `mxCELL`/`mxSTRUCT`/`mxOBJECT` exceeded `MatLimits.max_depth`.
+    DepthLimitExceeded { pub depth: u32, pub max_depth: u32 }
+    /// `miCOMPRESSED` element failed RFC 1950 ZLIB / RFC 1951 DEFLATE decoding (malformed).
+    ZlibMalformed
+    /// `miCOMPRESSED` stream ended prematurely.
+    ZlibTruncated
+    /// `miCOMPRESSED` decompressed size exceeded `MatLimits.max_decompressed_bytes` (anti-zip-bomb).
+    DecompressedLimitExceeded { pub max: u64 }
+    /// `miCOMPRESSED` Adler-32 checksum mismatch.
+    ZlibChecksumMismatch
+    /// `miCOMPRESSED` DEFLATE block count exceeded `MatLimits.max_deflate_blocks`.
+    ZlibBlockLimit
+    /// `miCOMPRESSED` stream requested an unsupported preset ZLIB dictionary (`FDICT = 1`).
+    ZlibUnsupportedDictionary
+    /// Expected a `miMATRIX` element (for example, inside `miCOMPRESSED` or `MatrixView.parse`).
+    NotAMatrix { pub actual: DataType }
+    /// Caller invoked a numeric/sparse/char/cell/struct operation on an incompatible `MxClass`.
+    ClassMismatch { pub expected: MxClass, pub actual: MxClass }
+    /// Caller requested an operation on an empty `miMATRIX` placeholder.
+    EmptyMatrix
+    /// Destination slice passed to `decode_*_into` had fewer elements than required.
+    BufferTooSmall { pub needed: u64, pub provided: u64 }
+    /// Index was out of range (`index >= len`).
+    IndexOutOfBounds { pub index: u64, pub limit: u64 }
+    /// Writer received invalid dimensions, mismatched value slice length, or oversize field.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic & 8-Byte Alignment Helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b`, failing with `MatError.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { MatError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `a * b`, failing with `MatError.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { MatError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Number of padding bytes (`0..=7`) needed to align `n` up to an 8-byte boundary.
+@inline(always)
+pub fn pad8_len(n: u64) -> u64 {
+    let rem: u64 = n & 7u64
+    if rem == 0u64 { 0u64 } else { 8u64 - rem }
+}
+
+/// Checked alignment of `n` up to the next 8-byte boundary.
+@inline(always)
+pub fn align8_u64(n: u64) -> u64 fails { MatError } {
+    checked_add_u64(n, pad8_len(n))?
+}
+
+/// Verify that `needed` bytes are available in `buf` starting at `pos`.
+@inline(always)
+pub fn check_avail(buf: [u8], pos: u64, needed: u64) fails { MatError } {
+    if pos > buf.len() || needed > buf.len() - pos {
+        let avail: u64 = if pos >= buf.len() { 0u64 } else { buf.len() - pos }
+        fail .Truncated { needed, available: avail }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Endian-Aware Scalar Loaders (LE "IM" and BE "MI")
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn load_i8(buf: [u8], at: u64) -> i8 {
+    buf[at].to_i8()
+}
+
+@inline(always)
+pub fn load_u16(buf: [u8], at: u64, endian: Endianness) -> u16 {
+    match endian {
+        .Little => std.bytes.load_u16_le(buf, at),
+        .Big => std.bytes.load_u16_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i16(buf: [u8], at: u64, endian: Endianness) -> i16 {
+    load_u16(buf, at, endian).to_i16()
+}
+
+@inline(always)
+pub fn load_u32(buf: [u8], at: u64, endian: Endianness) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(buf, at),
+        .Big => std.bytes.load_u32_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i32(buf: [u8], at: u64, endian: Endianness) -> i32 {
+    load_u32(buf, at, endian).to_i32()
+}
+
+@inline(always)
+pub fn load_u64(buf: [u8], at: u64, endian: Endianness) -> u64 {
+    match endian {
+        .Little => std.bytes.load_u64_le(buf, at),
+        .Big => std.bytes.load_u64_be(buf, at),
+    }
+}
+
+@inline(always)
+pub fn load_i64(buf: [u8], at: u64, endian: Endianness) -> i64 {
+    load_u64(buf, at, endian).to_i64()
+}
+
+@inline(always)
+pub fn load_f32(buf: [u8], at: u64, endian: Endianness) -> f32 {
+    std.f32.from_bits(load_u32(buf, at, endian))
+}
+
+@inline(always)
+pub fn load_f64(buf: [u8], at: u64, endian: Endianness) -> f64 {
+    std.f64.from_bits(load_u64(buf, at, endian))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice & UTF-8 Helpers
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate that `s` is strictly valid UTF-8 (RFC 3629) without allocating.
+pub fn is_valid_utf8(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = s[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return false
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                return false
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            let b3: u8 = s[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                return false
+            }
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Trim trailing NUL (`0x00`) bytes from a fixed-width field slot without allocating.
+@inline(always)
+pub fn trim_trailing_nul(s: [u8]) -> [u8] from { s } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n && s[i] != 0u8 {
+        i += 1u64
+    }
+    s[0u64..i]
+}
+
+/// Trim trailing ASCII spaces (`0x20`) and NUL (`0x00`) bytes without allocating.
+@inline(always)
+pub fn trim_header_desc(s: [u8]) -> [u8] from { s } {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s[end - 1u64]
+        if b == 0u8 || b == 0x20u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}

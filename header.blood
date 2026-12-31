@@ -1,0 +1,121 @@
+/// 128-byte MathWorks MATLAB Level 5 (`.mat`) file header codec.
+///
+/// Layout (bytes `0..128`):
+/// - `0..116`: Descriptive ASCII text (first 4 bytes MUST NOT be NUL `0x00`,
+///   distinguishing Level 5 from legacy Level 4 MAT-files).
+/// - `116..124`: Subsystem data offset (8 bytes; all `0x00` or all `0x20` when absent,
+///   otherwise an unsigned 64-bit integer in file endianness).
+/// - `124..126`: Version (`u16` in file endianness, MUST be `0x0100`).
+/// - `126..128`: Endianness indicator (`"IM"` = Little-Endian, `"MI"` = Big-Endian).
+namespace matlab_mat
+
+/// Zero-allocation `@derive(Copy)` view over a validated 128-byte Level 5 MAT header.
+@derive(Copy)
+pub struct MatHeaderView {
+    /// Raw 116-byte descriptive header field (`buf[0..116]`).
+    pub description_raw: [u8],
+    /// Raw 8-byte subsystem data offset field (`buf[116..124]`).
+    pub subsys_raw: [u8],
+    /// Decoded subsystem data offset (`0` if all-NUL or all-space, else `u64` in file endianness).
+    pub subsys_data_offset: u64,
+    /// Format version (`0x0100` for Level 5).
+    pub version: u16,
+    /// Detected file endianness (`Little` for `"IM"`, `Big` for `"MI"`).
+    pub endianness: Endianness,
+}
+
+/// Parse and validate a 128-byte MathWorks MATLAB Level 5 header with zero heap allocations.
+pub fn MatHeaderView.parse(buf: [u8]) -> MatHeaderView from { buf } fails { MatError } {
+    check_avail(buf, 0u64, MAT_HEADER_LEN)?
+
+    // Level 5 discrimination rule: none of the first 4 bytes may be 0x00.
+    if buf[0u64] == 0u8 || buf[1u64] == 0u8 || buf[2u64] == 0u8 || buf[3u64] == 0u8 {
+        fail .NotLevel5Header
+    }
+
+    // Endianness indicator at bytes 126..128: "IM" (LE) or "MI" (BE).
+    let e0: u8 = buf[MAT_ENDIAN_OFFSET]
+    let e1: u8 = buf[MAT_ENDIAN_OFFSET + 1u64]
+    let endianness: Endianness = if e0 == 0x49u8 && e1 == 0x4Du8 {
+        .Little
+    } else if e0 == 0x4Du8 && e1 == 0x49u8 {
+        .Big
+    } else {
+        fail .InvalidEndianIndicator { b0: e0, b1: e1 }
+    }
+
+    // Version at bytes 124..126 in the detected file endianness must be 0x0100.
+    let version: u16 = load_u16(buf, MAT_VERSION_OFFSET, endianness)
+    if version != MAT_VERSION_5 {
+        fail .UnsupportedVersion { version }
+    }
+
+    // Subsystem data offset: all 0x00 or all 0x20 means no subsystem data (0).
+    let subsys_raw: [u8] = buf[MAT_SUBSYS_OFFSET..MAT_VERSION_OFFSET]
+    let all_space_or_nul: bool = true
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u8 = subsys_raw[i]
+        if b != 0u8 && b != 0x20u8 {
+            all_space_or_nul = false
+            break
+        }
+        i += 1u64
+    }
+    let subsys_data_offset: u64 = if all_space_or_nul {
+        0u64
+    } else {
+        load_u64(buf, MAT_SUBSYS_OFFSET, endianness)
+    }
+
+    MatHeaderView {
+        description_raw: buf[0u64..MAT_DESC_LEN],
+        subsys_raw,
+        subsys_data_offset,
+        version,
+        endianness,
+    }
+}
+
+/// Borrow the header descriptive text with trailing spaces and NUL bytes trimmed (0 allocs).
+@inline(always)
+pub fn MatHeaderView.description_trimmed(h: MatHeaderView) -> [u8] from { h } {
+    trim_header_desc(h.description_raw)
+}
+
+/// Owned representation of a validated MATLAB Level 5 file header.
+@derive(Eq, Show)
+pub struct MatHeader {
+    pub description: str,
+    pub subsys_data_offset: u64,
+    pub version: u16,
+    pub endianness: Endianness,
+}
+
+/// Convert a zero-alloc `MatHeaderView` into an owned `MatHeader`.
+/// Non-UTF-8 bytes in the descriptive ASCII text are replaced with `'?'`.
+pub fn MatHeader.from_view(h: MatHeaderView) -> MatHeader {
+    let trimmed: [u8] = h.description_trimmed()
+    let desc: str = if is_valid_utf8(trimmed) {
+        std.text.from_utf8_slice(trimmed) ?? ""
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+        let i: u64 = 0u64
+        while i < trimmed.len() {
+            let b: u8 = trimmed[i]
+            if b >= 0x20u8 && b <= 0x7Eu8 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(0x3Fu8)
+            }
+            i += 1u64
+        }
+        out.to_str() ?? ""
+    }
+    MatHeader {
+        description: desc,
+        subsys_data_offset: h.subsys_data_offset,
+        version: h.version,
+        endianness: h.endianness,
+    }
+}

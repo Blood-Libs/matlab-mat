@@ -1,0 +1,282 @@
+/// Unit tests for 128-byte Level 5 headers (LE `"IM"` and BE `"MI"`), all 14 `mi*`
+/// data types, Normal & Small Data Elements (SDE), `MatElementIter`, pure ZLIB
+/// compression/decompression, Adler-32, and anti-zip-bomb `MatLimits` enforcement.
+namespace matlab_mat
+
+priv fn make_raw_header(desc: str, subsys: u64, ver: u16, endian: Endianness) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAT_HEADER_LEN)
+    let i: u64 = 0u64
+    while i < desc.len() && i < MAT_DESC_LEN {
+        b.push_byte(desc.byte(i))
+        i += 1u64
+    }
+    while i < MAT_DESC_LEN {
+        b.push_byte(0x20u8)
+        i += 1u64
+    }
+    match endian {
+        .Little => {
+            b.push_u64_le(subsys)
+            b.push_u16_le(ver)
+            b.push_byte(0x49u8)
+            b.push_byte(0x4Du8)
+        }
+        .Big => {
+            b.push_u64_be(subsys)
+            b.push_u16_be(ver)
+            b.push_byte(0x4Du8)
+            b.push_byte(0x49u8)
+        }
+    }
+    b.into_vec()
+}
+
+test "header_little_and_big_endian_roundtrip" {
+    let le: Vec<u8> = make_raw_header("MATLAB 5.0 LE Test", 0u64, 0x0100u16, .Little)
+    let hv_le: MatHeaderView = MatHeaderView.parse(le.view_of())?
+    assert hv_le.endianness == .Little
+    assert hv_le.version == 0x0100u16
+    assert hv_le.subsys_data_offset == 0u64
+    assert slice_eq(hv_le.description_trimmed(), "MATLAB 5.0 LE Test")
+    let h_le: MatHeader = MatHeader.from_view(hv_le)
+    assert h_le.description == "MATLAB 5.0 LE Test"
+    assert h_le.endianness == .Little
+
+    let be: Vec<u8> = make_raw_header("MATLAB 5.0 BE Subsys", 0x0000_0000_0000_1234u64, 0x0100u16, .Big)
+    let hv_be: MatHeaderView = MatHeaderView.parse(be.view_of())?
+    assert hv_be.endianness == .Big
+    assert hv_be.version == 0x0100u16
+    assert hv_be.subsys_data_offset == 0x1234u64
+    assert slice_eq(hv_be.description_trimmed(), "MATLAB 5.0 BE Subsys")
+
+    // All-space subsystem offset (Octave style) decodes to 0
+    let oct: Vec<u8> = make_raw_header("MATLAB 5.0 Octave", 0x2020_2020_2020_2020u64, 0x0100u16, .Little)
+    let hv_oct: MatHeaderView = MatHeaderView.parse(oct.view_of())?
+    assert hv_oct.subsys_data_offset == 0u64
+}
+
+test "header_rejects_truncated_level4_bad_endian_and_bad_version" {
+    // Truncated (< 128 bytes)
+    let short_buf: [u8; 64] = [0x41u8; 64]
+    let r_short: Result<MatHeaderView, MatError> = try { MatHeaderView.parse(short_buf)? }
+    assert r_short.is_err()
+
+    // Level 4 NUL in first 4 bytes
+    let l4: Vec<u8> = make_raw_header("MATLAB 5.0", 0u64, 0x0100u16, .Little)
+    l4[2u64] = 0u8
+    let r_l4: Result<MatHeaderView, MatError> = try { MatHeaderView.parse(l4.view_of())? }
+    assert r_l4 is .Err(.NotLevel5Header)
+
+    // Invalid endian indicator
+    let bad_end: Vec<u8> = make_raw_header("MATLAB 5.0", 0u64, 0x0100u16, .Little)
+    bad_end[126u64] = 0x58u8
+    bad_end[127u64] = 0x59u8
+    let r_end: Result<MatHeaderView, MatError> = try { MatHeaderView.parse(bad_end.view_of())? }
+    assert r_end is .Err(.InvalidEndianIndicator { .. })
+
+    // Bad version (0x0200)
+    let bad_ver: Vec<u8> = make_raw_header("MATLAB 5.0", 0u64, 0x0200u16, .Little)
+    let r_ver: Result<MatHeaderView, MatError> = try { MatHeaderView.parse(bad_ver.view_of())? }
+    assert r_ver is .Err(.UnsupportedVersion { version: 0x0200u16 })
+
+    // Swapped version in Big Endian fails version check
+    let bad_be_ver: Vec<u8> = make_raw_header("MATLAB 5.0", 0u64, 0x0001u16, .Big)
+    let r_be_ver: Result<MatHeaderView, MatError> = try { MatHeaderView.parse(bad_be_ver.view_of())? }
+    assert r_be_ver is .Err(.UnsupportedVersion { version: 0x0001u16 })
+}
+
+test "all_14_data_types_and_15_mx_classes_wire_roundtrip" {
+    let valid_dt: [u32; 15] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 9u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32]
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let code: u32 = valid_dt[i]
+        let dt: DataType = DataType.from_raw(code, 0u64)?
+        assert dt.to_raw() == code
+        i += 1u64
+    }
+
+    // Reserved / invalid mi* codes: 0, 8, 10, 11, 19
+    let invalid_dt: [u32; 5] = [0u32, 8u32, 10u32, 11u32, 19u32]
+    i = 0u64
+    while i < 5u64 {
+        let r: Result<DataType, MatError> = try { DataType.from_raw(invalid_dt[i], 0u64)? }
+        assert r is .Err(.InvalidDataType { .. })
+        i += 1u64
+    }
+
+    // All 15 mxClass codes (1..=15)
+    let c: u8 = 1u8
+    while c <= 15u8 {
+        let cls: MxClass = MxClass.from_raw(c, 0u64)?
+        assert cls.to_raw() == c
+        c += 1u8
+    }
+    let r_c0: Result<MxClass, MatError> = try { MxClass.from_raw(0u8, 0u64)? }
+    assert r_c0 is .Err(.InvalidMxClass { .. })
+    let r_c16: Result<MxClass, MatError> = try { MxClass.from_raw(16u8, 0u64)? }
+    assert r_c16 is .Err(.InvalidMxClass { .. })
+}
+
+test "element_tags_normal_and_sde_little_and_big_endian" {
+    // Little-Endian SDE: miINT8 (1), len=3, payload="abc", 1 pad byte -> 8 bytes total
+    let sde_le: [u8; 8] = [0x01u8, 0x00u8, 0x03u8, 0x00u8, 0x61u8, 0x62u8, 0x63u8, 0x00u8]
+    let t_le: ElementTag = parse_element_tag(sde_le, 0u64, .Little, false)?
+    assert t_le.is_sde
+    assert t_le.data_type == .Int8
+    assert t_le.data_offset == 4u64
+    assert t_le.data_len == 3u64
+    assert t_le.padding == 1u64
+    assert t_le.next_offset == 8u64
+
+    // Big-Endian SDE: miINT8 (1), len=3 -> w0 = (3 << 16) | 1 = 0x00030001
+    let sde_be: [u8; 8] = [0x00u8, 0x03u8, 0x00u8, 0x01u8, 0x78u8, 0x79u8, 0x7Au8, 0x00u8]
+    let t_be: ElementTag = parse_element_tag(sde_be, 0u64, .Big, false)?
+    assert t_be.is_sde
+    assert t_be.data_type == .Int8
+    assert t_be.data_len == 3u64
+    assert t_be.next_offset == 8u64
+    assert slice_eq(sde_be[t_be.data_offset..t_be.data_offset + t_be.data_len], "xyz")
+
+    // Normal tag LE with 5-byte payload -> 3 pad bytes -> next_offset == 16
+    let norm_le: [u8; 16] = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let tn: ElementTag = parse_element_tag(norm_le, 0u64, .Little, false)?
+    assert !tn.is_sde
+    assert tn.data_type == .Int8
+    assert tn.data_len == 5u64
+    assert tn.padding == 3u64
+    assert tn.next_offset == 16u64
+    assert slice_eq(norm_le[tn.data_offset..tn.data_offset + tn.data_len], "hello")
+
+    // Reject SDE with byte_size == 5 (> 4)
+    let bad_sde_len: [u8; 8] = [0x01u8, 0x00u8, 0x05u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let r_bad_len: Result<ElementTag, MatError> = try { parse_element_tag(bad_sde_len, 0u64, .Little, false)? }
+    assert r_bad_len is .Err(.InvalidSdeTag { .. })
+
+    // Reject SDE with miMATRIX (14)
+    let bad_sde_mat: [u8; 8] = [0x0Eu8, 0x00u8, 0x04u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let r_bad_mat: Result<ElementTag, MatError> = try { parse_element_tag(bad_sde_mat, 0u64, .Little, false)? }
+    assert r_bad_mat is .Err(.InvalidSdeTag { .. })
+}
+
+test "zlib_adler32_roundtrip_and_anti_zip_bomb_limits" {
+    // RFC 1950 Adler-32 reference vectors
+    assert adler32("") == 0x0000_0001u32
+    assert adler32("Wikipedia") == 0x11E6_0398u32
+
+    // Compress and decompress across levels 0, 1, 6, 9
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        payload.push_byte(((i * 7u64) & 0x0Fu64).to_u8())
+        i += 1u64
+    }
+    let levels: [u8; 4] = [0u8, 1u8, 6u8, 9u8]
+    let li: u64 = 0u64
+    while li < 4u64 {
+        let z: Vec<u8> = compress_zlib_level(payload.view_of(), levels[li])
+        let out: Vec<u8> = decompress_zlib(z.view_of(), MatLimits.default())?
+        assert slice_eq(out.view_of(), payload.view_of())
+        li += 1u64
+    }
+
+    // Anti-zip-bomb limit: highly compressible 8192 zero bytes rejected when max_decompressed_bytes = 1024
+    let zeros: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let bomb: Vec<u8> = compress_zlib(zeros.view_of())
+    assert bomb.len() < 64u64
+    let tight: MatLimits = MatLimits { max_decompressed_bytes: 1024u64 }
+    let r_bomb: Result<Vec<u8>, MatError> = try { decompress_zlib(bomb.view_of(), tight)? }
+    assert r_bomb is .Err(.DecompressedLimitExceeded { max: 1024u64 })
+
+    // Corrupted Adler-32 trailer is rejected
+    let bad_adler: Vec<u8> = bomb.clone()
+    let last: u64 = bad_adler.len() - 1u64
+    bad_adler[last] = bad_adler[last] ^ 0xFFu8
+    let r_chk: Result<Vec<u8>, MatError> = try { decompress_zlib(bad_adler.view_of(), MatLimits.default())? }
+    assert r_chk is .Err(.ZlibChecksumMismatch)
+
+    // Corrupted ZLIB header CMF/FLG rejected
+    let bad_hdr: [u8; 6] = [0x78u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x01u8]
+    let r_hdr: Result<Vec<u8>, MatError> = try { decompress_zlib(bad_hdr, MatLimits.default())? }
+    assert r_hdr is .Err(.ZlibMalformed)
+}
+
+test "numeric_slice_view_random_access_and_error_guards" {
+    let w: MatWriter = MatWriter.new()
+    w.write_f64_as_i16("dw", [1i32, 3i32], [-50i16, 0i16, 75i16])?
+    w.write_u16("u16", [1i32, 2i32], [10u16, 65000u16])?
+    w.write_char("txt", "abc")?
+    let raw: Vec<u8> = w.finish()
+
+    let fv: MatFileView = MatFileView.parse(raw.view_of())?
+    let .Some(mdw) = fv.find_matrix("dw")? else { assert false; return }
+    let rv: NumericSliceView = mdw.real_view()?
+    assert rv.len() == 3u64
+    assert !rv.is_empty()
+    assert rv.raw_bytes().len() == 6u64
+    assert rv.get_f64(0u64)? == -50.0f64
+    assert rv.get_f64(2u64)? == 75.0f64
+    assert rv.get_i32(0u64)? == -50i32
+    assert rv.get_i16(2u64)? == 75i16
+
+    // Out-of-bounds index
+    let r_oob: Result<f64, MatError> = try { rv.get_f64(3u64)? }
+    assert r_oob is .Err(.IndexOutOfBounds { index: 3u64, limit: 3u64 })
+
+    // Buffer too small
+    let small: [f64; 2] = [0.0f64; 2]
+    let r_small: Result<u64, MatError> = try { mdw.decode_f64_into(mut small)? }
+    assert r_small is .Err(.BufferTooSmall { needed: 3u64, provided: 2u64 })
+
+    // Incompatible storage type (reading miINT16 storage as u8)
+    let r_inc: Result<u8, MatError> = try { rv.get_u8(0u64)? }
+    assert r_inc is .Err(.IncompatibleStorageType { .. })
+
+    // ClassMismatch (calling real_view on mxCHAR)
+    let .Some(mch) = fv.find_matrix("txt")? else { assert false; return }
+    let r_cls: Result<NumericSliceView, MatError> = try { mch.real_view()? }
+    assert r_cls is .Err(.ClassMismatch { expected: .Double, actual: .Char })
+
+    // Dim out of bounds
+    let r_dim: Result<i32, MatError> = try { mdw.dim_at(5u32)? }
+    assert r_dim is .Err(.IndexOutOfBounds { index: 5u64, limit: 2u64 })
+}
+
+test "limits_dos_guards_max_elements_max_dims_and_max_fields" {
+    let w: MatWriter = MatWriter.new()
+    w.write_u8("big", [4i32, 4i32, 4i32], [1u8; 64])?
+    let raw: Vec<u8> = w.finish()
+
+    // max_elements_per_array = 32 rejects 4x4x4 = 64 elements
+    let lim_el: MatLimits = MatLimits { max_elements_per_array: 32u64 }
+    let r_el: Result<MatFile, MatError> = try { MatFile.parse_with_limits(raw.view_of(), lim_el)? }
+    assert r_el is .Err(.ElementCountLimitExceeded { count: 64u64, max: 32u64 })
+
+    // max_dims = 2 rejects 3D array
+    let lim_dim: MatLimits = MatLimits { max_dims: 2u32 }
+    let r_dim: Result<MatFile, MatError> = try { MatFile.parse_with_limits(raw.view_of(), lim_dim)? }
+    assert r_dim is .Err(.InvalidDimensions { .. })
+
+    // max_fields = 2 rejects 3-field struct
+    let ws: MatWriter = MatWriter.new()
+    let st: MatArray = MatArray {
+        name: "s3",
+        dims: [1i32, 1i32],
+        flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+        is_empty: false,
+        data: .Struct {
+            data: StructData {
+                class_name: .None,
+                field_names: ["a", "b", "c"],
+                fields: [mk_scalar_f64(1.0f64), mk_scalar_f64(2.0f64), mk_scalar_f64(3.0f64)],
+            },
+        },
+    }
+    ws.write_array(st)?
+    let raw_s: Vec<u8> = ws.finish()
+    let lim_f: MatLimits = MatLimits { max_fields: 2u32 }
+    let r_f: Result<MatFile, MatError> = try { MatFile.parse_with_limits(raw_s.view_of(), lim_f)? }
+    assert r_f is .Err(.InvalidStructMetadata { .. })
+}

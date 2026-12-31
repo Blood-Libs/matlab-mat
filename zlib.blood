@@ -1,0 +1,113 @@
+/// Pure Blood RFC 1950 ZLIB / RFC 1951 DEFLATE / Adler-32 codec for MATLAB Level 5
+/// `miCOMPRESSED (15)` data elements, backed by `std.compress.deflate` with strict
+/// anti-zip-bomb `MatLimits` enforcement (`caps: []`, `0 unsafe`, zero external deps,
+/// freestanding `wasm32-unknown-unknown` compatible).
+namespace matlab_mat
+
+/// Map a `std.compress.deflate.Error` into `MatError` without heap allocation.
+@inline(always)
+priv fn map_zlib_error(e: std.compress.deflate.Error, max_out: u64) -> MatError {
+    match e {
+        .Malformed => .ZlibMalformed,
+        .Truncated => .ZlibTruncated,
+        .OutputTooLarge => .DecompressedLimitExceeded { max: max_out },
+        .ChecksumMismatch => .ZlibChecksumMismatch,
+        .BlockLimit => .ZlibBlockLimit,
+        .UnsupportedDictionary => .ZlibUnsupportedDictionary,
+    }
+}
+
+/// Compute the RFC 1950 Adler-32 checksum over `bytes`.
+@inline(always)
+pub fn adler32(bytes: [u8]) -> u32 {
+    std.compress.deflate.adler32(bytes)
+}
+
+/// Decompress an RFC 1950 ZLIB stream into a newly allocated `Vec<u8>`, enforcing
+/// `limits.max_decompressed_bytes` and `limits.max_deflate_blocks` against zip-bombs.
+pub fn decompress_zlib(compressed: [u8], limits: MatLimits) -> Vec<u8> fails { MatError } {
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: limits.max_decompressed_bytes,
+        max_blocks: limits.max_deflate_blocks,
+        size_hint: 0u64,
+    }
+    let res: Result<Vec<u8>, std.compress.deflate.Error> = try {
+        std.compress.deflate.inflate_zlib(compressed, opts)?
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_zlib_error(e, limits.max_decompressed_bytes),
+    }
+}
+
+/// Decompress an RFC 1950 ZLIB stream onto the end of a caller-owned reusable `out`
+/// buffer, enforcing `limits` and returning the number of decompressed bytes appended.
+/// Callers can `out.clear()` before calling to reuse a single scratch allocation across
+/// multiple `miCOMPRESSED` elements.
+pub fn decompress_zlib_into(
+    compressed: [u8],
+    limits: MatLimits,
+    mut out: Vec<u8>,
+) -> u64 fails { MatError } {
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: limits.max_decompressed_bytes,
+        max_blocks: limits.max_deflate_blocks,
+        size_hint: 0u64,
+    }
+    let res: Result<u64, std.compress.deflate.Error> = try {
+        std.compress.deflate.inflate_zlib_into(compressed, opts, mut out)?
+    }
+    match res {
+        .Ok(written) => written,
+        .Err(e) => fail map_zlib_error(e, limits.max_decompressed_bytes),
+    }
+}
+
+/// Decompress a `miCOMPRESSED (15)` `RawElementView` into a freshly allocated `Vec<u8>`.
+pub fn decompress_compressed_element(
+    elem: RawElementView,
+    limits: MatLimits,
+) -> Vec<u8> fails { MatError } {
+    if elem.tag.data_type != .Compressed {
+        fail .UnexpectedDataType {
+            expected: .Compressed,
+            actual: elem.tag.data_type,
+            offset: elem.tag.data_offset,
+        }
+    }
+    decompress_zlib(elem.payload, limits)?
+}
+
+/// Decompress a `miCOMPRESSED (15)` `RawElementView` into a caller-provided reusable
+/// `scratch` buffer (clearing `scratch` first) and return the decompressed byte length.
+pub fn decompress_compressed_element_into(
+    elem: RawElementView,
+    limits: MatLimits,
+    mut scratch: Vec<u8>,
+) -> u64 fails { MatError } {
+    if elem.tag.data_type != .Compressed {
+        fail .UnexpectedDataType {
+            expected: .Compressed,
+            actual: elem.tag.data_type,
+            offset: elem.tag.data_offset,
+        }
+    }
+    scratch.clear()
+    decompress_zlib_into(elem.payload, limits, mut scratch)?
+}
+
+/// Compress `raw` into an RFC 1950 ZLIB stream at the default compression level (`6`).
+pub fn compress_zlib(raw: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(raw)
+}
+
+/// Compress `raw` into an RFC 1950 ZLIB stream at compression `level` (`0..=9`).
+pub fn compress_zlib_level(raw: [u8], level: u8) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib_level(raw, level)
+}
+
+/// Append an RFC 1950 ZLIB stream for `raw` at compression `level` (`0..=9`) onto `out`,
+/// returning the number of compressed bytes written.
+pub fn compress_zlib_level_into(raw: [u8], level: u8, mut out: Vec<u8>) -> u64 {
+    std.compress.deflate.deflate_zlib_level_into(raw, level, mut out)
+}

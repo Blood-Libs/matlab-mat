@@ -1,0 +1,506 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `MatFileView`,
+/// `MatElementIter`, `MatMatrixIter`, `MatrixView`, `DimIter`, `NumericSliceView`,
+/// `decode_*_into`, `Num*Iter`, `CellElemIter`, `StructFieldIter`, and scratch-based
+/// `miCOMPRESSED` decoding, plus `std.Tape` round-trip property tests and zero-trap fuzzing.
+namespace matlab_mat
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_mat_walk(buf: [u8]) -> u64 fails { MatError } {
+    let fv: MatFileView = MatFileView.parse(buf)?
+    let acc: u64 = fv.element_count + fv.matrix_count + fv.compressed_count
+        + fv.header.version.to_u64() + fv.header.subsys_data_offset
+        + fv.header.description_trimmed().len()
+
+    let mit: MatMatrixIter = fv.matrices()
+    loop {
+        let .Some(mv) = mit.next()? else { break }
+        acc = acc + mv.name.len() + mv.ndims.to_u64() + mv.total_elems + mv.mx_class().to_raw().to_u64()
+        let ni: u64 = 0u64
+        while ni < mv.name.len() {
+            acc = acc + mv.name[ni].to_u64()
+            ni += 1u64
+        }
+        let dit: DimIter = mv.dims()
+        loop {
+            let .Some(d) = dit.next() else { break }
+            acc = acc + d.to_u64()
+        }
+        match mv.mx_class() {
+            .Double => {
+                let it: NumF64Iter = mv.real_view()?.iter_f64()?
+                loop {
+                    let .Some(v) = it.next() else { break }
+                    acc = acc + v.to_bits()
+                }
+                if mv.imag_view()? is .Some(iv) {
+                    let iit: NumF64Iter = iv.iter_f64()?
+                    loop {
+                        let .Some(v) = iit.next() else { break }
+                        acc = acc + v.to_bits()
+                    }
+                }
+            }
+            .Single => {
+                let it: NumF32Iter = mv.real_view()?.iter_f32()?
+                loop {
+                    let .Some(v) = it.next() else { break }
+                    acc = acc + v.to_bits().to_u64()
+                }
+                if mv.imag_view()? is .Some(iv) {
+                    let iit: NumF32Iter = iv.iter_f32()?
+                    loop {
+                        let .Some(v) = iit.next() else { break }
+                        acc = acc + v.to_bits().to_u64()
+                    }
+                }
+            }
+            .Int8 => {
+                let it: NumI8Iter = mv.real_view()?.iter_i8()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u8().to_u64() }
+            }
+            .UInt8 => {
+                let it: NumU8Iter = mv.real_view()?.iter_u8()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u64() }
+            }
+            .Int16 => {
+                let it: NumI16Iter = mv.real_view()?.iter_i16()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u16().to_u64() }
+            }
+            .UInt16 => {
+                let it: NumU16Iter = mv.real_view()?.iter_u16()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u64() }
+            }
+            .Int32 => {
+                let it: NumI32Iter = mv.real_view()?.iter_i32()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u32().to_u64() }
+            }
+            .UInt32 => {
+                let it: NumU32Iter = mv.real_view()?.iter_u32()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u64() }
+            }
+            .Int64 => {
+                let it: NumI64Iter = mv.real_view()?.iter_i64()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v.to_u64() }
+            }
+            .UInt64 => {
+                let it: NumU64Iter = mv.real_view()?.iter_u64()?
+                loop { let .Some(v) = it.next() else { break }; acc = acc + v }
+            }
+            .Char => {
+                let ch: [u8] = mv.char_raw_bytes()?
+                let ci: u64 = 0u64
+                while ci < ch.len() {
+                    acc = acc + ch[ci].to_u64()
+                    ci += 1u64
+                }
+            }
+            .Sparse => {
+                acc = acc + mv.sparse_nnz()?
+                let ir_it: NumI32Iter = mv.sparse_ir_view()?.iter_i32()?
+                loop { let .Some(r) = ir_it.next() else { break }; acc = acc + r.to_u64() }
+                let jc_it: NumI32Iter = mv.sparse_jc_view()?.iter_i32()?
+                loop { let .Some(c) = jc_it.next() else { break }; acc = acc + c.to_u64() }
+                let pr_it: NumF64Iter = mv.sparse_pr_view()?.iter_f64()?
+                loop { let .Some(p) = pr_it.next() else { break }; acc = acc + p.to_bits() }
+            }
+            .Cell => {
+                let cit: CellElemIter = mv.cells()?
+                loop {
+                    let .Some(cm) = cit.next()? else { break }
+                    if !cm.is_empty {
+                        acc = acc + cm.total_elems
+                    }
+                }
+            }
+            .Struct | .Object => {
+                let sfit: StructFieldIter = mv.struct_fields()?
+                loop {
+                    let .Some(fe) = sfit.next()? else { break }
+                    acc = acc + fe.elem_index + fe.field_index.to_u64() + fe.field_name.len()
+                    if !fe.value.is_empty {
+                        acc = acc + fe.value.total_elems
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_decode_into_all_types(buf: [u8]) -> u64 fails { MatError } {
+    let fv: MatFileView = MatFileView.parse(buf)?
+    let b_f64: [f64; 8] = [0.0f64; 8]
+    let b_im64: [f64; 8] = [0.0f64; 8]
+    let b_f32: [f32; 8] = [0.0f32; 8]
+    let b_i32: [i32; 8] = [0i32; 8]
+    let b_u16: [u16; 8] = [0u16; 8]
+    let b_i16: [i16; 8] = [0i16; 8]
+    let b_u8: [u8; 8] = [0u8; 8]
+    let b_log: [bool; 8] = [false; 8]
+
+    let acc: u64 = 0u64
+    if fv.find_matrix("dc")? is .Some(m) {
+        let nr: u64 = m.decode_f64_into(mut b_f64)?
+        let ni: u64 = m.decode_imag_f64_into(mut b_im64)?
+        acc = acc + nr + ni + b_f64[0u64].to_bits() + b_im64[0u64].to_bits()
+    }
+    if fv.find_matrix("s")? is .Some(m) {
+        let n: u64 = m.decode_f32_into(mut b_f32)?
+        acc = acc + n + b_f32[0u64].to_bits().to_u64()
+    }
+    if fv.find_matrix("i32")? is .Some(m) {
+        let n: u64 = m.decode_i32_into(mut b_i32)?
+        acc = acc + n + b_i32[0u64].to_u32().to_u64()
+    }
+    if fv.find_matrix("u16")? is .Some(m) {
+        let n: u64 = m.decode_u16_into(mut b_u16)?
+        acc = acc + n + b_u16[0u64].to_u64()
+    }
+    if fv.find_matrix("i16")? is .Some(m) {
+        let n: u64 = m.decode_i16_into(mut b_i16)?
+        acc = acc + n + b_i16[0u64].to_u16().to_u64()
+    }
+    if fv.find_matrix("u8")? is .Some(m) {
+        let n: u64 = m.decode_u8_into(mut b_u8)?
+        acc = acc + n + b_u8[0u64].to_u64()
+    }
+    if fv.find_matrix("lg")? is .Some(m) {
+        let n: u64 = m.decode_logical_into(mut b_log)?
+        acc = acc + n + (if b_log[0u64] { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_parse_preinflated_matrix(inflated_elem: [u8], endian: Endianness) -> u64 fails { MatError } {
+    let mv: MatrixView = MatrixView.parse(inflated_elem, endian)?
+    let dst: [f64; 16] = [0.0f64; 16]
+    let n: u64 = mv.decode_f64_into(mut dst)?
+    let acc: u64 = n + mv.name.len()
+    let i: u64 = 0u64
+    while i < n {
+        acc = acc + dst[i].to_bits()
+        i += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_walk_le_and_be" {
+    let endians: [Endianness; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let w: MatWriter = MatWriter.with_endianness(endians[ei])
+        w.write_f64_complex("dc", [2i32, 2i32], [1.0f64, 2.0f64, 3.0f64, 4.0f64], [-1.0f64, 0.5f64, 2.0f64, -3.5f64])?
+        w.write_f64_as_i16("dw", [1i32, 4i32], [-10i16, 20i16, -30i16, 40i16])?
+        w.write_f32("s", [2i32, 2i32], [0.5f32, 1.5f32, -2.5f32, 3.5f32])?
+        w.write_i8("i8", [1i32, 3i32], [-5i8, 0i8, 7i8])?
+        w.write_u8("u8", [1i32, 4i32], [1u8, 2u8, 3u8, 4u8])?
+        w.write_i16("i16", [1i32, 2i32], [-300i16, 300i16])?
+        w.write_u16("u16", [1i32, 2i32], [1000u16, 2000u16])?
+        w.write_i32("i32", [1i32, 2i32], [-100000i32, 100000i32])?
+        w.write_u32("u32", [1i32, 2i32], [10u32, 999999u32])?
+        w.write_i64("i64", [1i32, 2i32], [-500i64, 500i64])?
+        w.write_u64("u64", [1i32, 2i32], [1u64, 2u64])?
+        w.write_logical("lg", [1i32, 3i32], [true, false, true])?
+        w.write_char("ch", "zero-alloc")?
+        w.write_sparse_f64("sp", 4i32, 2i32, [1i32, 3i32], [0i32, 1i32, 2i32], [5.0f64, 9.0f64])?
+
+        let cell_arr: MatArray = MatArray {
+            name: "cl",
+            dims: [1i32, 2i32],
+            flags: ArrayFlags { mx_class: .Cell, complex: false, global: false, logical: false, nzmax: 0u32 },
+            is_empty: false,
+            data: .Cell { elements: [mk_scalar_f64(1.0f64), mk_empty_arr()] },
+        }
+        w.write_array(cell_arr)?
+
+        let st_arr: MatArray = MatArray {
+            name: "st",
+            dims: [1i32, 1i32],
+            flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+            is_empty: false,
+            data: .Struct {
+                data: StructData {
+                    class_name: .None,
+                    field_names: ["x", "y"],
+                    fields: [mk_scalar_f64(11.0f64), mk_scalar_f64(22.0f64)],
+                },
+            },
+        }
+        w.write_array(st_arr)?
+
+        let raw: Vec<u8> = w.finish()
+        let a1: u64 = zero_alloc_full_mat_walk(raw.view_of())?
+        let a2: u64 = zero_alloc_decode_into_all_types(raw.view_of())?
+        assert a1 != 0u64
+        assert a2 != 0u64
+        ei += 1u64
+    }
+}
+
+test "budget_zero_alloc_matrix_view_on_decompressed_scratch" {
+    let w: MatWriter = MatWriter.new()
+    w.set_compress(true)
+    w.write_f64("sig", [2i32, 4i32], [1.0f64, -2.0f64, 3.5f64, -4.5f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64])?
+    let raw: Vec<u8> = w.finish()
+
+    let fv: MatFileView = MatFileView.parse(raw.view_of())?
+    assert fv.compressed_count == 1u64
+    let it: MatElementIter = fv.elements()
+    let .Some(elem) = it.next()? else { assert false; return }
+    let scratch: Vec<u8> = []
+    let _ = decompress_compressed_element_into(elem, MatLimits.default(), mut scratch)?
+
+    // Parsing the decompressed miMATRIX from scratch executes with 0 heap allocations!
+    let acc: u64 = zero_alloc_parse_preinflated_matrix(scratch.view_of(), fv.endianness())?
+    assert acc != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn draw_f64_finite(mut t: std.Tape) -> f64 {
+    let raw: i32 = t.pick(200001u64).to_i32() - 100000i32
+    raw.to_f64() * 0.0625f64
+}
+
+priv fn draw_f32_finite(mut t: std.Tape) -> f32 {
+    let raw: i32 = t.pick(40001u64).to_i32() - 20000i32
+    raw.to_f32() * 0.125f32
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "property_roundtrip_le_be_compressed_and_sde_numeric" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let endian: Endianness = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+        let compress: bool = t.pick(2u64) == 1u64
+        let use_sde: bool = t.pick(2u64) == 1u64
+        let d0: i32 = 1i32 + t.pick(4u64).to_i32()
+        let d1: i32 = 1i32 + t.pick(4u64).to_i32()
+        let d2: i32 = 1i32 + t.pick(3u64).to_i32()
+        let n3: u64 = d0.to_u64() * d1.to_u64() * d2.to_u64()
+
+        let w: MatWriter = MatWriter.with_endianness(endian)
+        w.set_compress(compress)
+        w.set_use_sde(use_sde)
+
+        let f64_r: Vec<f64> = Vec.with_capacity<f64>(n3)
+        let f64_i: Vec<f64> = Vec.with_capacity<f64>(n3)
+        let f32_v: Vec<f32> = Vec.with_capacity<f32>(n3)
+        let i32_v: Vec<i32> = Vec.with_capacity<i32>(n3)
+        let k: u64 = 0u64
+        while k < n3 {
+            f64_r.push(draw_f64_finite(mut t))
+            f64_i.push(draw_f64_finite(mut t))
+            f32_v.push(draw_f32_finite(mut t))
+            i32_v.push(t.pick(0x1_0000_0000u64).to_u32().to_i32())
+            k += 1u64
+        }
+
+        w.write_f64_complex("Z", [d0, d1, d2], f64_r.view_of(), f64_i.view_of())?
+        w.write_f32("tensor_f32", [d0, d1, d2], f32_v.view_of())?
+        w.write_i32("idx", [d0, d1, d2], i32_v.view_of())?
+        let raw: Vec<u8> = w.finish()
+
+        let mf: MatFile = MatFile.parse(raw.view_of())?
+        assert mf.header.endianness == endian
+        assert mf.arrays.len() == 3u64
+        assert mf.arrays[0u64].name == "Z"
+        assert mf.arrays[0u64].dims == [d0, d1, d2]
+        match mf.arrays[0u64].data {
+            .Numeric { data: .Double { real, imag } } => {
+                assert real.len() == n3
+                let .Some(im) = imag else { assert false; return }
+                let j: u64 = 0u64
+                while j < n3 {
+                    assert real[j].to_bits() == f64_r[j].to_bits()
+                    assert im[j].to_bits() == f64_i[j].to_bits()
+                    j += 1u64
+                }
+            }
+            _ => assert false,
+        }
+        match mf.arrays[1u64].data {
+            .Numeric { data: .Single { real, .. } } => {
+                let j: u64 = 0u64
+                while j < n3 {
+                    assert real[j].to_bits() == f32_v[j].to_bits()
+                    j += 1u64
+                }
+            }
+            _ => assert false,
+        }
+        match mf.arrays[2u64].data {
+            .Numeric { data: .Int32 { real, .. } } => assert real == i32_v,
+            _ => assert false,
+        }
+
+        if !compress {
+            let acc: u64 = zero_alloc_full_mat_walk(raw.view_of())?
+            assert acc != 0u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fuzz_try_all(buf: [u8]) -> u64 {
+    let lim: MatLimits = MatLimits {
+        max_decompressed_bytes: 16_384u64,
+        max_deflate_blocks: 1_000u64,
+        max_depth: 16u32,
+        max_elements_per_array: 4_096u64,
+        max_dims: 16u32,
+        max_fields: 64u32,
+    }
+    let acc: u64 = 0u64
+    let r1: Result<u64, MatError> = try { zero_alloc_full_mat_walk(buf)? }
+    if r1 is .Ok(v) { acc = acc + v }
+    let r2: Result<MatFile, MatError> = try { MatFile.parse_with_limits(buf, lim)? }
+    if r2 is .Ok(mf) { acc = acc + mf.arrays.len() }
+    acc
+}
+
+test "fuzz_matlab_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w1: MatWriter = MatWriter.new()
+    w1.write_f64_complex("a", [2i32, 2i32], [1.0f64, 2.0f64, 3.0f64, 4.0f64], [0.5f64, -0.5f64, 1.5f64, -1.5f64])?
+    w1.write_sparse_f64("sp", 3i32, 2i32, [0i32, 2i32], [0i32, 1i32, 2i32], [3.0f64, 4.0f64])?
+    let base1: Vec<u8> = w1.finish()
+
+    let w2: MatWriter = MatWriter.big_endian()
+    w2.set_compress(true)
+    w2.write_char("txt", "fuzz-be")?
+    w2.write_f64_as_i16("dw", [1i32, 3i32], [-1i16, 0i16, 1i16])?
+    let base2: Vec<u8> = w2.finish()
+
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 220u64)
+        let _ = fuzz_try_all(raw.view_of())
+
+        let m1: Vec<u8> = base1.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(m1.len())
+            m1[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let tr1: u64 = t.pick(m1.len() + 1u64)
+        let _ = fuzz_try_all(m1.view_of()[0u64..tr1])
+
+        let m2: Vec<u8> = base2.clone()
+        let pos2: u64 = t.pick(m2.len())
+        m2[pos2] = t.pick(256u64).to_u8()
+        let tr2: u64 = t.pick(m2.len() + 1u64)
+        let _ = fuzz_try_all(m2.view_of()[0u64..tr2])
+    }
+}
+
+test "property_roundtrip_sparse_cell_struct_le_be" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let endian: Endianness = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+        let compress: bool = t.pick(2u64) == 1u64
+        let nrows: i32 = 2i32 + t.pick(6u64).to_i32()
+        let ncols: i32 = 2i32 + t.pick(5u64).to_i32()
+
+        let ir: Vec<i32> = []
+        let jc: Vec<i32> = [0i32]
+        let pr: Vec<f64> = []
+        let pi: Vec<f64> = []
+        let c: i32 = 0i32
+        while c < ncols {
+            let cnt: u64 = t.pick(3u64)
+            let k: u64 = 0u64
+            while k < cnt {
+                ir.push(t.pick(nrows.to_u64()).to_i32())
+                pr.push(draw_f64_finite(mut t))
+                pi.push(draw_f64_finite(mut t))
+                k += 1u64
+            }
+            jc.push(ir.len().to_i32())
+            c += 1i32
+        }
+
+        let v0: f64 = draw_f64_finite(mut t)
+        let v1: f64 = draw_f64_finite(mut t)
+        let w: MatWriter = MatWriter.with_endianness(endian)
+        w.set_compress(compress)
+        w.write_sparse_f64_complex("S", nrows, ncols, ir.view_of(), jc.view_of(), pr.view_of(), pi.view_of())?
+
+        let st: MatArray = MatArray {
+            name: "R",
+            dims: [1i32, 1i32],
+            flags: ArrayFlags { mx_class: .Struct, complex: false, global: false, logical: false, nzmax: 0u32 },
+            is_empty: false,
+            data: .Struct {
+                data: StructData {
+                    class_name: .None,
+                    field_names: ["x", "c"],
+                    fields: [
+                        mk_scalar_f64(v0),
+                        MatArray {
+                            name: "",
+                            dims: [1i32, 2i32],
+                            flags: ArrayFlags { mx_class: .Cell, complex: false, global: false, logical: false, nzmax: 0u32 },
+                            is_empty: false,
+                            data: .Cell { elements: [mk_scalar_f64(v1), mk_empty_arr()] },
+                        },
+                    ],
+                },
+            },
+        }
+        w.write_array(st)?
+        let raw: Vec<u8> = w.finish()
+
+        let mf: MatFile = MatFile.parse(raw.view_of())?
+        assert mf.arrays.len() == 2u64
+        let .Some(as_sp) = mf.find_by_name("S") else { assert false; return }
+        match as_sp.data {
+            .Sparse { data } => {
+                assert data.ir == ir
+                assert data.jc == jc
+                assert data.real.len() == pr.len()
+                let .Some(im) = data.imag else { assert false; return }
+                let j: u64 = 0u64
+                while j < pr.len() {
+                    assert data.real[j].to_bits() == pr[j].to_bits()
+                    assert im[j].to_bits() == pi[j].to_bits()
+                    j += 1u64
+                }
+            }
+            _ => assert false,
+        }
+        let .Some(as_r) = mf.find_by_name("R") else { assert false; return }
+        match as_r.data {
+            .Struct { data } => {
+                let .Some(fx) = data.get_field(0u64, "x") else { assert false; return }
+                match fx.data {
+                    .Numeric { data: .Double { real, .. } } => assert real[0u64].to_bits() == v0.to_bits(),
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+}

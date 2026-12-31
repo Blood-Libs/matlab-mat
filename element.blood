@@ -1,0 +1,149 @@
+/// Zero-allocation MATLAB Level 5 Data Element tag decoder, Small Data Element (SDE)
+/// support, and top-level `MatElementIter` stream iterator.
+///
+/// Tag encoding rules (MathWorks MAT-File Format Level 5):
+/// - **Normal Data Element:** `word0 = load_u32(buf, pos, endian)` has upper 16 bits == `0`.
+///   - `data_type = word0`, `byte_size = load_u32(buf, pos + 4, endian)`.
+///   - Payload lives at `pos + 8 .. pos + 8 + byte_size`.
+///   - Padding: `0` for `miCOMPRESSED (15)`; `(8 - (byte_size % 8)) % 8` for all others.
+/// - **Small Data Element (SDE):** `word0` has upper 16 bits `!= 0`.
+///   - `data_type = word0 & 0xFFFF`, `byte_size = word0 >> 16`.
+///   - Must satisfy `1 <= byte_size <= 4` and not `miMATRIX`/`miCOMPRESSED`.
+///   - Payload lives inline at `pos + 4 .. pos + 4 + byte_size`; total slot is always 8 bytes.
+namespace matlab_mat
+
+/// Parsed metadata of a single MATLAB Level 5 Data Element (Normal or SDE).
+@derive(Copy, Eq, Show)
+pub struct ElementTag {
+    pub data_type: DataType,
+    pub data_offset: u64,
+    pub data_len: u64,
+    pub padding: u64,
+    pub next_offset: u64,
+    pub is_sde: bool,
+}
+
+/// Zero-allocation view of one raw Data Element (tag + borrowed payload slice).
+@derive(Copy)
+pub struct RawElementView {
+    pub buf: [u8],
+    pub endianness: Endianness,
+    pub tag: ElementTag,
+    pub payload: [u8],
+}
+
+/// Parse one Normal or Small Data Element (SDE) tag starting at byte offset `pos` in `buf`.
+///
+/// When `allow_eof_unpadded` is `true` (used for top-level file elements), an uncompressed
+/// element whose exact payload ends at `buf.len()` without trailing alignment bytes is
+/// accepted cleanly; subelements inside `miMATRIX` pass `allow_eof_unpadded = false` so
+/// 8-byte internal alignment is strictly enforced.
+pub fn parse_element_tag(
+    buf: [u8],
+    pos: u64,
+    endian: Endianness,
+    allow_eof_unpadded: bool,
+) -> ElementTag fails { MatError } {
+    check_avail(buf, pos, 8u64)?
+    let w0: u32 = load_u32(buf, pos, endian)
+    let upper: u32 = w0 >> 16u32
+
+    if upper != 0u32 {
+        // Small Data Element (SDE): 4B tag + 1..4B inline data + (4 - len)B padding = 8B total
+        let raw_type: u32 = w0 & 0x0000_FFFFu32
+        let byte_size: u32 = upper
+        if byte_size > 4u32 {
+            fail .InvalidSdeTag { data_type: raw_type, byte_size, offset: pos }
+        }
+        let dt: DataType = DataType.from_raw(raw_type, pos)?
+        if dt == .Matrix || dt == .Compressed {
+            fail .InvalidSdeTag { data_type: raw_type, byte_size, offset: pos }
+        }
+        let data_offset: u64 = checked_add_u64(pos, 4u64)?
+        let data_len: u64 = byte_size.to_u64()
+        let padding: u64 = 4u64 - data_len
+        let next_offset: u64 = checked_add_u64(pos, 8u64)?
+        return ElementTag {
+            data_type: dt,
+            data_offset,
+            data_len,
+            padding,
+            next_offset,
+            is_sde: true,
+        }
+    }
+
+    // Normal Data Element: 4B type + 4B byte_size + payload + optional 8B alignment padding
+    let dt: DataType = DataType.from_raw(w0, pos)?
+    let byte_size: u64 = load_u32(buf, pos + 4u64, endian).to_u64()
+    let data_offset: u64 = checked_add_u64(pos, 8u64)?
+    check_avail(buf, data_offset, byte_size)?
+    let data_end: u64 = checked_add_u64(data_offset, byte_size)?
+
+    let pad: u64 = if dt == .Compressed { 0u64 } else { pad8_len(byte_size) }
+    let next_offset: u64 = if pad == 0u64 {
+        data_end
+    } else if data_end == buf.len() && allow_eof_unpadded {
+        data_end
+    } else {
+        check_avail(buf, data_end, pad)?
+        checked_add_u64(data_end, pad)?
+    }
+
+    ElementTag {
+        data_type: dt,
+        data_offset,
+        data_len: byte_size,
+        padding: next_offset - data_end,
+        next_offset,
+        is_sde: false,
+    }
+}
+
+/// Parse one Data Element at `pos` and return its zero-copy `RawElementView`.
+@inline(always)
+pub fn read_raw_element(
+    buf: [u8],
+    pos: u64,
+    endian: Endianness,
+    allow_eof_unpadded: bool,
+) -> RawElementView from { buf } fails { MatError } {
+    let tag: ElementTag = parse_element_tag(buf, pos, endian, allow_eof_unpadded)?
+    let payload: [u8] = buf[tag.data_offset..tag.data_offset + tag.data_len]
+    RawElementView { buf, endianness: endian, tag, payload }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Top-Level Data Element Iterator (`MatElementIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over top-level Data Elements
+/// (after the 128-byte header) in a MATLAB Level 5 `.mat` buffer.
+@derive(Copy)
+pub struct MatElementIter {
+    priv buf: [u8],
+    priv endianness: Endianness,
+    priv pos: u64,
+}
+
+/// Construct a `MatElementIter` starting at byte offset `MAT_HEADER_LEN` (`128`).
+@inline(always)
+pub fn MatElementIter.new(buf: [u8], endianness: Endianness) -> MatElementIter from { buf } {
+    MatElementIter { buf, endianness, pos: MAT_HEADER_LEN }
+}
+
+/// Current byte cursor offset within the `.mat` buffer.
+@inline(always)
+pub fn MatElementIter.offset(it: MatElementIter) -> u64 {
+    it.pos
+}
+
+/// Return the next top-level `RawElementView`, or `.None` at exact EOF.
+pub fn MatElementIter.next(mut it: MatElementIter) -> Option<RawElementView> from { it } fails { MatError } {
+    if it.pos >= it.buf.len() {
+        return .None
+    }
+    let elem: RawElementView = read_raw_element(it.buf, it.pos, it.endianness, true)?
+    it.pos = elem.tag.next_offset
+    .Some(elem)
+}
