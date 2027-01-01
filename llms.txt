@@ -1,0 +1,28 @@
+# matlab-mat (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc MathWorks MATLAB Level 5 (.mat) scientific N-D array binary codec: LE/BE, SDE tags, all 14 mi* types, complex/sparse/cell/struct, pure ZLIB & MatWriter
+
+- Version: v0.1.0
+- Package name: matlab_mat
+- Install: `blood pkg add github:Blood-Libs/matlab-mat@v0.1.0 --name matlab_mat`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Math, DSP & Stats
+- Repository: https://github.com/Blood-Libs/matlab-mat
+- Docs: https://blood-libs.github.io/matlab-mat/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.054 ms vs Rust 0.120 ms (2.21x Rust/Blood)
+- WASM32: Blood 0.058 ms vs Rust 0.234 ms
+- Native ELF: Blood 160.6 KiB vs Rust 367.8 KiB (-56%)
+- Peak RSS: Blood 2108 KiB vs Rust 2772 KiB (-24%)
+
+## Modules (7 source files, 6130 LOC, 29 pub fn)
+- `element.blood` (149 LOC, 2 pub fn, 3 pub types)
+- `error.blood` (638 LOC, 19 pub fn, 22 pub types)
+- `header.blood` (121 LOC, 0 pub fn, 2 pub types)
+- `matrix.blood` (1553 LOC, 0 pub fn, 13 pub types)
+- `numeric.blood` (957 LOC, 0 pub fn, 11 pub types)
+- `writer.blood` (896 LOC, 0 pub fn, 1 pub types)
+- `zlib.blood` (113 LOC, 8 pub fn, 0 pub types)
