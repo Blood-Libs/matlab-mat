@@ -1,8 +1,18 @@
 # `matlab_mat` — Pure Blood Zero-Alloc MathWorks MATLAB Level 5 (`.mat`) Scientific N-D Array Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/matlab-mat@v0.1.0 --name matlab_mat` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/matlab-mat/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/matlab-mat/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/matlab-mat@v0.1.0 --name matlab_mat`
+> **Docs & Benchmarks:** [blood-libs.github.io/matlab-mat/](https://blood-libs.github.io/matlab-mat/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.054 ms | 0.120 ms | **Blood 2.21× faster** |
+| WASM32 `Oz` gz | 6.4 KiB | 37.2 KiB | -83% |
+| Native ELF / RSS | 160.6 KiB / 2108 KiB | 367.8 KiB / 2772 KiB | -56% ELF |
+| LLVM Tests | 30/30 passed (1.13s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary codec for **MathWorks MATLAB Level 5 (`.mat`, version `0x0100`)**
 scientific N-D array datasets in pure **Blood `v0.0.26`**, inspired by `dthul/matfile` (`matfile 0.5.0`)
